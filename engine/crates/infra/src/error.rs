@@ -39,6 +39,26 @@ impl ApiError {
         Self::new(400, "invalid_request", message, json!({}))
     }
 
+    /// 401 `unauthenticated`; the caller must present a valid bearer token.
+    pub fn unauthenticated() -> Self {
+        Self::new(
+            401,
+            "unauthenticated",
+            "missing, invalid, or revoked bearer token",
+            json!({}),
+        )
+    }
+
+    /// 403 `forbidden`; the authenticated principal lacks the required grant.
+    pub fn forbidden(message: impl Into<String>, details: Value) -> Self {
+        Self::new(403, "forbidden", message, details)
+    }
+
+    /// 403 `forbidden` with empty details.
+    pub fn forbidden_simple(message: impl Into<String>) -> Self {
+        Self::new(403, "forbidden", message, json!({}))
+    }
+
     /// 404 `not_found`.
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(404, "not_found", message, json!({}))

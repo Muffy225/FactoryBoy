@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 //! FactoryBoy engine HTTP API (local synthetic-data prototype).
 //!
-//! The prototype has no authentication or authorization; `actor_id` and
-//! `actor_role` are unverified caller claims and the 403 role checks are
-//! workflow rules, not security. Local only; do not expose publicly.
+//! T3 adds bearer-token authentication and per-factory role memberships:
+//! mutating lifecycle requests derive the actor from the authenticated token.
+//! Tokens are local prototype credentials, not a production identity provider.
+//! Local only; do not expose publicly.
 
 mod config;
 mod dto;
@@ -60,11 +61,13 @@ async fn run_server() -> Result<(), String> {
     init_tracing();
 
     tracing::warn!(
-        "prototype mode: no authentication, local synthetic data only, do not expose publicly"
+        "prototype mode: local bearer-token auth on synthetic data only, do not expose publicly"
     );
-    tracing::warn!(
-        "actor_id and actor_role are unverified caller claims; role checks are workflow rules, not security"
-    );
+    if config.bootstrap_token.is_some() {
+        tracing::warn!(
+            "FB_BOOTSTRAP_TOKEN is set: the bootstrap admin endpoint is enabled (local dev only)"
+        );
+    }
 
     let pg = factoryboy_infra::connect_postgres(&config.database_url)
         .await
@@ -97,6 +100,7 @@ async fn run_server() -> Result<(), String> {
 
     let app = http::build_router(http::AppState {
         store: Arc::new(store),
+        bootstrap_token: config.bootstrap_token.clone(),
     });
 
     let serve_result = axum::serve(listener, app)

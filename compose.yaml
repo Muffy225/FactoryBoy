@@ -1,6 +1,8 @@
 # Local synthetic-data prototype stack for the FactoryBoy engine vertical slice.
-# Loopback-only ports; no production auth; PostgreSQL trust auth is dev-only.
-# Do not expose this stack publicly and do not use real customer data.
+# Loopback-only ports. The API requires bearer tokens (local prototype auth);
+# the bootstrap secret below is a local-only dev value, not a real credential.
+# PostgreSQL trust auth is dev-only. Do not expose this stack publicly and do
+# not use real customer data.
 
 services:
   postgres:
@@ -62,6 +64,8 @@ services:
       FB_RATE_LIMIT_PER_MINUTE: ${FB_RATE_LIMIT_PER_MINUTE:-120}
       FB_EVENT_CACHE_TTL_SECONDS: 300
       FB_PROJECTION_POLL_MS: 500
+      # Local-only dev bootstrap secret for POST /v1/auth/bootstrap.
+      FB_BOOTSTRAP_TOKEN: ${FB_BOOTSTRAP_TOKEN:-factoryboy-local-bootstrap}
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:

@@ -36,6 +36,9 @@ pub struct Config {
     pub event_cache_ttl_seconds: u64,
     /// Projection worker polling interval in milliseconds.
     pub projection_poll_ms: u64,
+    /// Optional local bootstrap secret for the one-time admin provisioning
+    /// endpoint. Unset disables bootstrap; values must be at least 16 chars.
+    pub bootstrap_token: Option<String>,
 }
 
 fn var_nonempty(name: &str) -> Option<String> {
@@ -71,6 +74,12 @@ impl Config {
             Ok(value) if !value.trim().is_empty() => value,
             _ => return Err("DATABASE_URL must be set".to_string()),
         };
+        let bootstrap_token = var_nonempty("FB_BOOTSTRAP_TOKEN");
+        if let Some(token) = &bootstrap_token {
+            if token.chars().count() < 16 {
+                return Err("FB_BOOTSTRAP_TOKEN must be at least 16 characters when set".to_string());
+            }
+        }
         Ok(Self {
             database_url,
             redis_url: optional_string("REDIS_URL", DEFAULT_REDIS_URL),
@@ -86,6 +95,7 @@ impl Config {
                 DEFAULT_EVENT_CACHE_TTL_SECONDS,
             )?,
             projection_poll_ms: positive_u64("FB_PROJECTION_POLL_MS", DEFAULT_PROJECTION_POLL_MS)?,
+            bootstrap_token,
         })
     }
 }
@@ -101,6 +111,7 @@ impl Default for Config {
             rate_limit_per_minute: DEFAULT_RATE_LIMIT_PER_MINUTE,
             event_cache_ttl_seconds: DEFAULT_EVENT_CACHE_TTL_SECONDS,
             projection_poll_ms: DEFAULT_PROJECTION_POLL_MS,
+            bootstrap_token: None,
         }
     }
 }

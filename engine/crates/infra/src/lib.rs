@@ -2,6 +2,7 @@
 //! FactoryBoy engine infrastructure: PostgreSQL transactions, Redis adapters,
 //! and the MongoDB timeline projection.
 
+mod auth_store;
 mod db;
 pub mod error;
 pub mod models;
@@ -11,6 +12,12 @@ mod redis_store;
 mod store;
 mod timefmt;
 
+pub use auth_store::{
+    actor_factory_roles, actor_memberships, assign_membership, authenticate_bearer_token,
+    bootstrap_admin, constant_time_eq, create_actor, generate_token, hash_token,
+    factory_exists, remove_membership, revoke_actor_tokens, rotate_actor_token, ActorRecord,
+    ActorTokenRecord, AuthenticatedActor, MembershipRecord,
+};
 pub use db::{connect as connect_postgres, run_migrations};
 pub use error::{is_unique_violation, map_sqlx_error, ApiError};
 pub use models::{

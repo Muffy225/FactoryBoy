@@ -2,7 +2,7 @@
 
 FactoryBoy is a proposed **Factory Maintenance Registry** for Indian SMB factories. The pilot workflow covers offline QR-based breakdown capture, ticket routing and escalation, a basic preventive-maintenance (PM) register, and short owner reporting. Optional local AI triage is deferred and off by default. FactoryBoy is unrelated to the Python `factory_boy` library.
 
-**Status (2026-12-29):** Documentation plus a **local synthetic-data Rust + C++ engine vertical slice implemented and verified locally**. The slice includes the pure C++ transition engine, Rust FFI/core crates, Axum HTTP API, PostgreSQL/Redis/MongoDB persistence, Docker Compose stack, and end-to-end tests; commands and outcomes are recorded in the [Local verification record](#local-verification-record-2026-12-29). It is a localhost-only prototype with no production authentication and is **not** a pilot product: there is no pilot customer, deployment, revenue, production auth, UI, or validated vendor integration. The 14-day ₹30,000 contracted MRR target is an unvalidated hypothesis and has not been achieved.
+**Status (2026-12-29):** Documentation plus a **local synthetic-data Rust + C++ engine vertical slice implemented and verified locally**. The slice includes the pure C++ transition engine, Rust FFI/core crates, Axum HTTP API, PostgreSQL/Redis/MongoDB persistence, local prototype bearer-token authentication with per-factory role memberships (T3 local subset), Docker Compose stack, and end-to-end tests; commands and outcomes are recorded in the [Local verification record](#local-verification-record-2026-12-29). It is a localhost-only prototype with no production authentication or identity provider and is **not** a pilot product: there is no pilot customer, deployment, revenue, production auth, UI, or validated vendor integration. The 14-day ₹30,000 contracted MRR target is an unvalidated hypothesis and has not been achieved.
 
 ## Contents
 
@@ -41,9 +41,10 @@ The narrow two-week pilot hypothesis:
 | C++ transition module (`engine/native/engine`) | **Implemented; native tests pass locally (2026-12-29)** | Pure C ABI v1; exhaustive transition matrix, input validation, null-pointer and cycle/reason checks; 10,012 C++ checks passed. |
 | Rust FFI wrapper (`engine/crates/engine-ffi`) and complete C++ transition coverage | **Implemented; tests pass locally (2026-12-29)** | Links the C++ static library on Windows GNU; layout/FFI tests pass; build/test binary needs no MinGW C++ runtime DLLs. |
 | Rust workspace (`core`, `engine-ffi`, `infra`, `api`) | **Implemented locally; 27 Rust tests pass (2026-12-29)** | `core` 19 tests (7 digest + 6 transitions + 6 wire), `engine-ffi` 7, `infra` projection sanitization 1. |
-| Rust API + PostgreSQL/Redis/MongoDB + Compose + e2e | **Implemented locally as a synthetic-data prototype; verified locally (2026-12-29)** | All four Compose services healthy; `engine/tests/e2e.py` PASS with 1,470 checks across sections 1–12. Verification-register T11–T16 are **Verified locally** only, not pilot-validated. |
+| Rust API + PostgreSQL/Redis/MongoDB + Compose + e2e | **Implemented locally as a synthetic-data prototype; verified locally (2026-12-29)** | All four Compose services healthy; `engine/tests/e2e.py` PASS with 1,673 checks across sections 1–13. Verification-register T3 (local prototype subset) and T11–T16 are **Verified locally** only, not pilot-validated. |
 | Pilot integrations (ODK Central, Baserow, n8n, WhatsApp) | **Proposed; not built** | Integration register T1–T8, T17 are **To verify**. |
-| Auth, lifecycle action UI, PM register, notification outbox/escalation, AI triage | **Proposed / deferred** | No production auth in the slice; `actor_id`/`actor_role` are unverified caller claims. AI is default-off. |
+| Prototype auth: bearer tokens, platform admin, factory role memberships | **Implemented locally; verified locally (2026-12-29)** | T3 local subset: opaque tokens (SHA-256 stored), admin API, `/v1/auth/bootstrap` gated by optional `FB_BOOTSTRAP_TOKEN`, membership-scoped lifecycle actions and reads, token rotation/revocation. Not production auth; no identity provider, sessions, or MFA. |
+| Lifecycle action UI, production identity/auth, PM register, notification outbox/escalation, AI triage | **Proposed / deferred** | Production identity provider/role mapping, SSO/MFA, UI, and ODK/Baserow action interfaces remain **To verify**. AI is default-off. |
 
 ## Commercial hypothesis
 
@@ -119,7 +120,7 @@ Rules that always hold:
 - Expected `status` and `cycle_no` are checked on each transition; stale expectations are rejected.
 - An ODK `instanceID` may seed a creation event ID only; every later action needs a new `event_id`.
 
-Roles are **proposed** and unverified. The local vertical slice has **no production authentication**; `actor_id` and `actor_role` are caller claims, and role rejections are workflow rules, not a security boundary.
+Roles are **proposed** and unverified. The local vertical slice has **local prototype bearer-token authentication with per-factory role memberships** (T3 local subset, Verified locally): the actor identity comes from the bearer token, and an optional `actor_role` body field selects among memberships the actor holds in that factory. It is **not production authentication**; there is no identity provider, session, MFA, or production role mapping, and prototype role checks are not a production security boundary.
 
 ## Databases and data ownership
 
@@ -151,11 +152,14 @@ Roles are **proposed** and unverified. The local vertical slice has **no product
 | [engine/crates/engine-ffi/src/lib.rs](engine/crates/engine-ffi/src/lib.rs) | Safe Rust wrapper over the C ABI and build script link. |
 | [engine/crates/core/src/lib.rs](engine/crates/core/src/lib.rs) | Domain enums, transition evaluation, and canonical digest helpers. |
 | [engine/crates/infra/src/store.rs](engine/crates/infra/src/store.rs) | PostgreSQL commands, event-ledger idempotency, cycle history, and Redis cache integration. |
-| [engine/crates/api/src/main.rs](engine/crates/api/src/main.rs) | Axum API server, routes, middleware, configuration, and healthcheck subcommand. |
+| [engine/crates/infra/src/auth_store.rs](engine/crates/infra/src/auth_store.rs) | Actor, hashed bearer-token, and factory-membership persistence and authentication for the local prototype (T3 subset). |
+| [engine/crates/api/src/main.rs](engine/crates/api/src/main.rs) | Axum API server startup, configuration, and healthcheck subcommand. |
+| [engine/crates/api/src/http.rs](engine/crates/api/src/http.rs) | Router, bearer-token extractor, admin/membership checks, handlers, rate-limit middleware, request logging. |
 | [engine/migrations/202612290001_init.sql](engine/migrations/202612290001_init.sql) | PostgreSQL schema, constraints, append-only ledger triggers, and projection outbox. |
-| [compose.yaml](compose.yaml) | Local synthetic-data stack: PostgreSQL, Redis, MongoDB, and API on loopback ports. |
+| [engine/migrations/202612290002_auth.sql](engine/migrations/202612290002_auth.sql) | Actor, token, and factory-membership schema (SHA-256 token hashes; per-factory role memberships). |
+| [compose.yaml](compose.yaml) | Local synthetic-data stack: PostgreSQL, Redis, MongoDB, and API on loopback ports, with a local-only dev bootstrap value. |
 | [engine/Dockerfile](engine/Dockerfile) | Multi-stage local prototype image build for `factoryboy-api`. |
-| [engine/tests/e2e.py](engine/tests/e2e.py) | Stdlib end-to-end checks against the running local stack (sections 1–12). |
+| [engine/tests/e2e.py](engine/tests/e2e.py) | Stdlib end-to-end checks against the running local stack (sections 1–13, including T3 auth). |
 | [engine/native/engine/run_tests.ps1](engine/native/engine/run_tests.ps1) | PowerShell script to compile and run the C++ engine test suite. |
 
 These files are present and verified locally as a synthetic-data prototype only; they are not a pilot system.
@@ -170,7 +174,7 @@ These files are present and verified locally as a synthetic-data prototype only;
 - MinGW/MSYS2 UCRT64 **g++ 16.2.0** at `C:\msys64\ucrt64\bin` (used by the engine build script; no MSVC is required).
 - Docker Desktop **29.7.2** and Docker Compose **v5.5.0** (running; needed for the local PostgreSQL/Redis/MongoDB + API stack).
 
-Do **not** create a `.env` file inside the repository: `tools/check_repo.py` rejects any `.env` or `.env.*` file except `.env.example`, even if it would be git-ignored. Put local settings in your shell/environment or an external secret store. The Compose file supplies its own non-secret local dev values.
+Do **not** create a `.env` file inside the repository: `tools/check_repo.py` rejects any `.env` or `.env.*` file except `.env.example`, even if it would be git-ignored. Put local settings in your shell/environment or an external secret store. The Compose file supplies its own local-only dev values, including a default `FB_BOOTSTRAP_TOKEN` (`factoryboy-local-bootstrap`) that enables the prototype bootstrap endpoint; override it in your shell for local runs and never treat it as a real credential.
 
 ### 1. Check the repository (verified)
 
@@ -239,11 +243,11 @@ docker compose up -d --build
 docker compose ps
 ```
 
-The first image build is slow because it compiles the Rust workspace and the C++ module. When healthy, `docker compose ps` shows `api`, `postgres`, `redis`, and `mongo` as `healthy`, with loopback-only published ports `127.0.0.1:8080`, `5432`, `6379`, and `27017`. The local stack uses PostgreSQL dev trust auth, no secrets, synthetic data only, and a non-root API process (uid 10001); do not expose it publicly.
+The first image build is slow because it compiles the Rust workspace and the C++ module. When healthy, `docker compose ps` shows `api`, `postgres`, `redis`, and `mongo` as `healthy`, with loopback-only published ports `127.0.0.1:8080`, `5432`, `6379`, and `27017`. The local stack uses PostgreSQL dev trust auth, synthetic data only, prototype bearer-token auth (the API rejects unauthenticated `/v1/*` requests), a local-only dev `FB_BOOTSTRAP_TOKEN` default in `compose.yaml`, no real secrets, and a non-root API process (uid 10001); do not expose it publicly.
 
 `docker compose down -v` stops the stack and deletes the synthetic PostgreSQL/MongoDB volumes; use it only when you intend to reset local state. The verification run started from `docker compose down -v` followed by `docker compose up -d --build`, and left the stack running healthy.
 
-### 5. Run the end-to-end tests (verified: 1,470 checks)
+### 5. Run the end-to-end tests (verified: 1,673 checks)
 
 With the stack up and healthy, from the repository root:
 
@@ -254,67 +258,84 @@ python engine/tests/e2e.py
 Expected final line:
 
 ```text
-PASS: 1470 checks passed
+PASS: 1673 checks passed
 ```
 
-The script uses synthetic, uniquely generated IDs and defaults to `http://127.0.0.1:8080`. It can be pointed elsewhere with `FB_BASE_URL` and must match the API's rate limit via `FB_RATE_LIMIT_PER_MINUTE` if you change it from the Compose default `120`. Section 10 temporarily stops and restarts the local `redis` and `mongo` Compose services for resilience checks. Never point this script at a shared or non-local environment.
+The script uses synthetic, uniquely generated IDs and defaults to `http://127.0.0.1:8080`. It bootstraps a synthetic admin actor with `FB_BOOTSTRAP_TOKEN` (defaulting to the Compose local-only value `factoryboy-local-bootstrap`) and creates synthetic actors and factory memberships through the admin API. It can be pointed elsewhere with `FB_BASE_URL` and must match the API's rate limit via `FB_RATE_LIMIT_PER_MINUTE` if you change it from the Compose default `120`. Section 10 temporarily stops and restarts the local `redis` and `mongo` Compose services for resilience checks. Never point this script at a shared or non-local environment.
 
 ### API walkthrough (verified locally)
 
-The following synthetic-data PowerShell walkthrough was run against the local stack on 2026-12-29 with a unique run ID. It creates a tenant, factory, asset, and ticket; replays ticket creation; acknowledges the ticket; reads the canonical ticket; and reads the derived MongoDB timeline. Request bodies are strict JSON (unknown fields are rejected with `400 invalid_request`).
+The following synthetic-data PowerShell walkthrough was run against the local stack on 2026-12-29 with a unique run ID. It bootstraps a local platform admin, creates synthetic actors and factory memberships, and uses bearer tokens to create a tenant, factory, asset, and ticket; replay ticket creation; acknowledge the ticket as the supervisor; read the canonical ticket; and read the derived MongoDB timeline. Request bodies are strict JSON (unknown fields are rejected with `400 invalid_request`).
 
 ```powershell
 $base = 'http://127.0.0.1:8080'
 $run = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds().ToString() + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$bootstrapSecret = if ($env:FB_BOOTSTRAP_TOKEN) { $env:FB_BOOTSTRAP_TOKEN } else { 'factoryboy-local-bootstrap' }
 
-# 1. Tenant, factory, asset (201 Created each)
-$tenant = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants" -ContentType 'application/json' `
+# 1. Bootstrap a local platform admin; the returned token is shown once
+$admin = Invoke-RestMethod -Method Post -Uri "$base/v1/auth/bootstrap" -ContentType 'application/json' `
+  -Headers @{ Authorization = "Bearer $bootstrapSecret" } -Body (@{ actor_id = "walk-admin-$run" } | ConvertTo-Json)
+$adminHeaders = @{ Authorization = "Bearer $($admin.token)" }
+
+# 2. Tenant, factory, asset (201 Created each; platform admin)
+$tenant = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants" -Headers $adminHeaders -ContentType 'application/json' `
   -Body (@{ name = "Walkthrough Tenant $run" } | ConvertTo-Json)
 
-$factory = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories" -ContentType 'application/json' `
+$factory = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories" -Headers $adminHeaders -ContentType 'application/json' `
   -Body (@{ name = "Walkthrough Factory $run"; timezone = 'Asia/Kolkata'; language = 'en' } | ConvertTo-Json)
 
-$asset = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/assets" -ContentType 'application/json' `
+$asset = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/assets" -Headers $adminHeaders -ContentType 'application/json' `
   -Body (@{ name = "Press $run"; description = 'Synthetic demo asset'; line = 'Press Line 1'; location = 'Bay 2'; criticality = 'high'; qr_code = "QR-$run" } | ConvertTo-Json)
 
-# 2. Create ticket in New, cycle 1 (201 Created)
+# 3. Synthetic operator and supervisor actors, each with a factory membership
+$operator = Invoke-RestMethod -Method Post -Uri "$base/v1/actors" -Headers $adminHeaders -ContentType 'application/json' `
+  -Body (@{ actor_id = "walk-op-$run" } | ConvertTo-Json)
+$opHeaders = @{ Authorization = "Bearer $($operator.token)" }
+Invoke-RestMethod -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/memberships" `
+  -Headers $adminHeaders -ContentType 'application/json' `
+  -Body (@{ actor_id = "walk-op-$run"; role = 'operator_reporter' } | ConvertTo-Json) | Out-Null
+
+$supervisor = Invoke-RestMethod -Method Post -Uri "$base/v1/actors" -Headers $adminHeaders -ContentType 'application/json' `
+  -Body (@{ actor_id = "walk-sup-$run" } | ConvertTo-Json)
+$supHeaders = @{ Authorization = "Bearer $($supervisor.token)" }
+Invoke-RestMethod -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/memberships" `
+  -Headers $adminHeaders -ContentType 'application/json' `
+  -Body (@{ actor_id = "walk-sup-$run"; role = 'supervisor_technician' } | ConvertTo-Json) | Out-Null
+
+# 4. Create ticket in New, cycle 1 as operator (201 Created); actor identity comes from the token
 $createdAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
 $createBody = @{
   event_id = "walk-$run-create"
   asset_id = $asset.id
-  actor_id = 'op-1'
-  actor_role = 'operator_reporter'
   occurred_at = $createdAt
   source_submission_id = "odk-sub-$run"
   source_form_version = 'form-v1'
 } | ConvertTo-Json
 $created = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/tickets" `
-  -ContentType 'application/json' -Body $createBody
+  -Headers $opHeaders -ContentType 'application/json' -Body $createBody
 
-# 3. Replay the same event_id + payload: HTTP 200, replayed=true, Idempotent-Replay: true
+# 5. Replay the same event_id + payload with the same token: HTTP 200, replayed=true, Idempotent-Replay: true
 $replayResponse = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/tickets" `
-  -ContentType 'application/json' -Body $createBody
+  -Headers $opHeaders -ContentType 'application/json' -Body $createBody
 $replay = $replayResponse.Content | ConvertFrom-Json
 
-# 4. Acknowledge (200 OK; ticket status Acknowledged, version 2)
+# 6. Acknowledge as supervisor (200 OK; ticket status Acknowledged, version 2)
 $ackBody = @{
   event_id = "walk-$run-ack"
   event_type = 'ticket.acknowledged'
-  actor_id = 'sup-1'
-  actor_role = 'supervisor_technician'
   occurred_at = [DateTime]::UtcNow.AddSeconds(5).ToString('yyyy-MM-ddTHH:mm:ssZ')
   expected_status = 'New'
   expected_cycle_no = 1
 } | ConvertTo-Json
 $acked = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/tickets/$($created.ticket.id)/transitions" `
-  -ContentType 'application/json' -Body $ackBody
+  -Headers $supHeaders -ContentType 'application/json' -Body $ackBody
 
-# 5. Read canonical ticket snapshot (PostgreSQL)
-$snapshot = Invoke-RestMethod -Method Get -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/tickets/$($created.ticket.id)"
+# 7. Read canonical ticket snapshot (PostgreSQL) as the operator
+$snapshot = Invoke-RestMethod -Method Get -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/tickets/$($created.ticket.id)" -Headers $opHeaders
 
-# 6. Read derived timeline (MongoDB projection; allow a moment for outbox projection)
+# 8. Read derived timeline (MongoDB projection; allow a moment for outbox projection)
 Start-Sleep -Milliseconds 1500
-$timeline = Invoke-RestMethod -Method Get -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/tickets/$($created.ticket.id)/timeline"
+$timeline = Invoke-RestMethod -Method Get -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/tickets/$($created.ticket.id)/timeline" -Headers $opHeaders
 
 $created | ConvertTo-Json -Depth 8
 "Replay status=$($replayResponse.StatusCode) replayed=$($replay.replayed) Idempotent-Replay=$($replayResponse.Headers['Idempotent-Replay'])"
@@ -355,11 +376,13 @@ Illustrative response shapes from that verified local flow (field names and type
 }
 ```
 
-- **Replay:** HTTP `200`, `Idempotent-Replay: true`, body has `"replayed": true` and the same recorded `ticket` snapshot. Same `event_id` with a different payload returns `409 event_id_conflict` with no mutation.
+- **Authentication:** every `/v1/*` request requires `Authorization: Bearer <token>`; missing, unknown, or revoked tokens return `401 unauthenticated`. `POST /v1/auth/bootstrap` uses the local `FB_BOOTSTRAP_TOKEN` value as the bearer secret (returns `403 bootstrap_disabled` when unset) and issues/rotates an admin token. Admin endpoints (`/v1/tenants`, `/v1/actors`, tokens, memberships, factories, assets) require a platform-admin token; lifecycle endpoints require a factory membership; reads require a membership or platform admin.
+- **Actor identity:** lifecycle requests derive `actor_id` from the token. The optional body `actor_id` must match the token actor (`403 forbidden` otherwise); the optional `actor_role` must be a role the actor holds in that factory (`403 forbidden` otherwise), and is required with `400 invalid_request` when the actor holds multiple roles. The ledger records the token actor and resolved role.
+- **Replay:** HTTP `200`, `Idempotent-Replay: true`, body has `"replayed": true` and the same recorded `ticket` snapshot. Same `event_id` with a different payload digest returns `409 event_id_conflict` with no mutation; because the digest includes the actor and role, replaying the same `event_id` with a different actor token is also a conflict.
 - **Applied transition:** first apply and replay both return `200`; the envelope is `{event_id, outcome:"applied", replayed, ticket}`. The `ticket` snapshot shows `status`, `cycle_no`, `version`, and all `cycles` with `cycle_no`, `opened_at`, `acknowledged_at`, `resolved_at`, `verified_at`, `ended_at`, `ended_reason`. Rejected transitions on an existing ticket return their recorded error status with `Idempotent-Replay: true` on replay.
 - **Ticket read:** `GET .../tickets/{ticket_id}` returns the bare ticket snapshot (no `outcome`/`replayed` envelope).
 - **Timeline read:** `GET .../tickets/{ticket_id}/timeline` returns `{"ticket_id":"...","derived":true,"events":[...]}`; each event has `event_id`, `tenant_id`, `factory_id`, `ticket_id`, `cycle_no`, `event_type`, `actor_id`, `actor_role`, `occurred_at`, `recorded_at`, `reason`, `source_submission_id`, `source_form_version`, `schema_version`, and `derived: true`. It is derived and may lag briefly after a command; if MongoDB is unavailable it returns `503 dependency_unavailable`.
-- **Errors:** all errors use `{"error":{"code","message","details":{...}}}`. Common codes: `invalid_request` (400), `not_found` (404), `role_not_allowed` (403), `qr_code_conflict` / `event_id_conflict` / `stale_ticket_state` (409), `invalid_transition` (422), `rate_limited` (429 with `Retry-After`), `dependency_unavailable` (503), `internal_error` (500). The full contract is in [docs/architecture.md](docs/architecture.md#engine-service-vertical-slice-implemented-locally-verified-locally).
+- **Errors:** all errors use `{"error":{"code","message","details":{...}}}`. Common codes: `invalid_request` (400), `unauthenticated` (401), `forbidden` / `bootstrap_disabled` / `role_not_allowed` (403), `not_found` (404), `actor_exists` / `qr_code_conflict` / `event_id_conflict` / `stale_ticket_state` (409), `invalid_transition` (422), `rate_limited` (429 with `Retry-After`), `dependency_unavailable` (503), `internal_error` (500). The full contract is in [docs/architecture.md](docs/architecture.md#engine-service-vertical-slice-implemented-locally-verified-locally).
 
 ### Troubleshooting the kit
 
@@ -370,11 +393,12 @@ Illustrative response shapes from that verified local flow (field names and type
 | `g++` not found or wrong toolchain linked | Prepend `C:\msys64\ucrt64\bin` to `$env:Path`; the host Rust target is `x86_64-pc-windows-gnu`. |
 | Compose services not healthy or port bind fails | Confirm Docker Desktop is running and loopback ports `8080`, `5432`, `6379`, `27017` are free; `docker compose ps` shows health; rebuild with `docker compose up -d --build`. |
 | `python tools/check_repo.py` reports an `.env` file | Remove the local `.env` from inside the repo; use shell environment variables instead. |
+| `401 unauthenticated` or `403 forbidden` | Missing/invalid/revoked token, no factory membership, spoofed `actor_id`, or unheld `actor_role`. Bootstrap a local admin with `FB_BOOTSTRAP_TOKEN` (Compose default is local-only) and assign memberships via `POST /v1/tenants/{tenant_id}/factories/{factory_id}/memberships`. |
 | `.env.*`/`target` noise in scans | The checker already skips `.git` and Rust `target` build-output directories. |
 
 ### What is not built yet
 
-There is **no** pilot product, production auth/identity layer, ODK form/ingestion, Baserow UI/PM register/config, n8n workflow, WhatsApp/notification outbox/retry, escalation rule, owner report, AI triage, production deployment, or tested backup/restore. Those remain Proposed or To verify (verification register T1–T10 and T17). Do not rely on guessed commands for them. The implemented local slice ends at the Rust API / PostgreSQL / Redis / MongoDB boundary.
+There is **no** pilot product, production auth/identity provider (only local prototype bearer tokens with factory memberships), ODK form/ingestion, Baserow UI/PM register/config, n8n workflow, WhatsApp/notification outbox/retry, escalation rule, owner report, AI triage, production deployment, or tested backup/restore. Those remain Proposed or To verify (verification register T1–T10, T3 production identity/UI, and T17). Do not rely on guessed commands for them. The implemented local slice ends at the Rust API / PostgreSQL / Redis / MongoDB boundary.
 
 ## Engine vertical slice (implemented locally)
 
@@ -382,13 +406,13 @@ There is **no** pilot product, production auth/identity layer, ODK form/ingestio
 
 - **C++ transition rule module** — implemented and tested. ABI v1, pure functions, fixed-width integers, no STL/alloc/exceptions/RTTI across the boundary, no I/O/clock/IDs. Checks in order: output zeroing → null/ABI/input validation → expected-vs-current state → structural transition → role. Returns `ALLOWED`, `INVALID_INPUT`, `STALE_STATE`, `INVALID_TRANSITION`, or `ROLE_NOT_ALLOWED`, plus next status/cycle/reason on success; 10,012 native checks pass.
 - **Rust core** — implemented and tested. Domain types with exact wire strings (`New`, `Acknowledged`, `Resolved`, `Verified`, `Reopened`; never `Closed`), transition evaluation wrapper, and canonical SHA-256 payload digest (`occurred_at` normalized to UTC RFC 3339, offsets equivalent, `event_id` excluded).
-- **Rust API** — implemented locally. Axum service with `GET /healthz`, `GET /readyz`, `POST /v1/tenants`, `POST /v1/tenants/{tenant_id}/factories`, `POST .../assets`, `POST .../tickets`, `POST .../tickets/{ticket_id}/transitions`, `GET .../tickets/{ticket_id}`, and `GET .../timeline`. Strict JSON validation; transactional replay/conflict handling via PostgreSQL `event_ledger`; Redis fixed-window rate limit and applied-event cache with fail-open; MongoDB timeline worker.
-- **PostgreSQL** — implemented locally. Migration creates scoped tenants/factories/assets, tickets/cycles with composite tenant/factory constraints, append-only `event_ledger` (`event_id` PK, payload digest, recorded result, applied/rejected outcome, rejection code) enforced by DB trigger plus composite cycle FK, and transactional `projection_outbox`.
+- **Rust API** — implemented locally. Axum service with `GET /healthz`, `GET /readyz`, `POST /v1/auth/bootstrap`, `POST /v1/actors`, `POST /v1/actors/{actor_id}/tokens/rotate`, `POST /v1/actors/{actor_id}/tokens/revoke`, `GET /v1/actors/{actor_id}/memberships`, `POST /v1/tenants`, `POST /v1/tenants/{tenant_id}/factories`, `POST .../memberships`, `DELETE .../memberships/{actor_id}/{role}`, `POST .../assets`, `POST .../tickets`, `POST .../tickets/{ticket_id}/transitions`, `GET .../tickets/{ticket_id}`, and `GET .../timeline`. Every `/v1/*` request except bootstrap requires a bearer token; bootstrap is gated by the optional local `FB_BOOTSTRAP_TOKEN` secret. Strict JSON validation; transactional replay/conflict handling via PostgreSQL `event_ledger`; Redis fixed-window rate limit and applied-event cache with fail-open; MongoDB timeline worker.
+- **PostgreSQL** — implemented locally. Migrations create scoped tenants/factories/assets, tickets/cycles with composite tenant/factory constraints, append-only `event_ledger` (`event_id` PK, payload digest, recorded result, applied/rejected outcome, rejection code) enforced by DB trigger plus composite cycle FK, transactional `projection_outbox`, and (T3) `actors`, `actor_tokens` (SHA-256 hashes only), and `factory_memberships` (per-factory roles with composite factory FK).
 - **Redis** — implemented locally as ephemeral only: fixed 60-second window counters (per-tenant scope from `/v1/tenants/{uuid}` paths, else `global`; default 120/minute; Lua `INCR` + first-hit `EXPIRE`) and a digest-checked applied-event cache (default TTL 300s); no locks; fails open on errors.
 - **MongoDB** — implemented locally as a derived, rebuildable `ticket_events` collection fed asynchronously from PostgreSQL `projection_outbox`; per-row isolated worker with `FOR UPDATE SKIP LOCKED`, idempotent `$setOnInsert` upsert by `_id = event_id`, sanitized error categories, and millisecond-precision BSON date timestamps. Never used for transitions, authorization, or idempotency.
-- **Docker Compose** — implemented locally. Local-only synthetic-data stack with PostgreSQL, Redis, MongoDB, and the API; no auth; loopback ports only; dev-only trust authentication; no secrets in the repo.
+- **Docker Compose** — implemented locally. Local-only synthetic-data stack with PostgreSQL, Redis, MongoDB, and the API; prototype bearer-token auth with a local-only dev bootstrap default; loopback ports only; dev-only PostgreSQL trust authentication; no real secrets in the repo.
 
-The slice proves the canonical workflow end to end locally on synthetic data. It is still **not** a pilot system: no auth, UI, ODK/Baserow/n8n/WhatsApp integration, notification outbox, escalation, PM register, reports, or customer data.
+The slice proves the canonical workflow end to end locally on synthetic data. It is still **not** a pilot system: no production auth/identity provider, UI, ODK/Baserow/n8n/WhatsApp integration, notification outbox, escalation, PM register, reports, or customer data.
 
 ## Local verification record (2026-12-29)
 
@@ -407,12 +431,14 @@ Commands and outcomes:
 | C++ engine tests | `$env:PSExecutionPolicyPreference = 'Bypass'; powershell -File engine/native/engine/run_tests.ps1` | PASS — `10012 checks, 0 failure(s)` |
 | Rust workspace tests | From `engine` with `cargo` and MSYS2 UCRT64 `g++` on `PATH`: `cargo test --workspace` | PASS — `27 passed; 0 failed` (`core` 19 = 7 digest + 6 transitions + 6 wire; `engine-ffi` 7; `infra` projection sanitization 1) |
 | Rust workspace build | From `engine`: `cargo build --workspace` (recorded during engine implementation workstream) | PASS |
-| Compose stack | `docker compose down -v` then `docker compose up -d --build`; `docker compose ps` | All 4 services healthy (`api`, `postgres`, `redis`, `mongo`); loopback ports `127.0.0.1:8080/5432/6379/27017`; stack left running healthy |
-| End-to-end tests | `python engine/tests/e2e.py` (stack up) | PASS — `1470 checks passed`, sections 1–12 |
-| Repository check | `python tools/check_repo.py` | PASS — 15/15 required files; 134 local links checked in 10 Markdown files; env hygiene; 54 text files scanned |
-| API walkthrough | Synthetic PowerShell tenant/factory/asset/ticket create, create replay, acknowledge, ticket GET, timeline GET against the running local stack | PASS — `201`/`200`/`200 Idempotent-Replay: true`, version 2 after acknowledge, derived timeline returned two events after projection delay |
+| Compose stack | `docker compose up -d --build --wait`; `docker compose ps` | All 4 services healthy (`api`, `postgres`, `redis`, `mongo`) after the T3 auth rebuild; loopback ports `127.0.0.1:8080/5432/6379/27017`; stack left running healthy |
+| End-to-end tests | `python engine/tests/e2e.py` (stack up) | PASS — `1673 checks passed`, sections 1–13 |
+| Repository check | `python tools/check_repo.py` | PASS — 15/15 required files; 139 local links checked in 10 Markdown files; env hygiene; 56 text files scanned |
+| API walkthrough | Updated synthetic PowerShell walkthrough: admin bootstrap, synthetic actors/memberships, tenant/factory/asset/ticket create, create replay, supervisor acknowledge, ticket GET, timeline GET against the running local stack | PASS — `201`/`200`/`200 Idempotent-Replay: true`, version 2 after acknowledge, derived timeline returned two events after projection delay |
 
-Local e2e coverage (sections 1–12): health/readiness; tenant/factory/asset creation with conflicts and validation; ticket creation, replay, and payload-digest conflict; happy path plus replay of an old acknowledgement; full lifecycle with domain rejections, ledger replay, and multi-cycle history; tenant/factory scoping and 404/400 behavior; PostgreSQL invariants via `psql`; MongoDB timeline projection and idempotency; Redis fixed-window rate limiting; Redis fail-open plus MongoDB outage catch-up and poison outbox-row isolation; concurrent duplicate `event_id` (simultaneous identical creation, identical transition, and distinct legal transitions from the same state); and append-only event ledger trigger plus composite cycle FK proofs.
+Local e2e coverage (sections 1–13): health/readiness; tenant/factory/asset creation with conflicts and validation; ticket creation, replay, and payload-digest conflict; happy path plus replay of an old acknowledgement; full lifecycle with domain rejections, ledger replay, and multi-cycle history; tenant/factory scoping and 404/400 behavior; PostgreSQL invariants via `psql`; MongoDB timeline projection and idempotency; Redis fixed-window rate limiting; Redis fail-open plus MongoDB outage catch-up and poison outbox-row isolation; concurrent duplicate `event_id` (simultaneous identical creation, identical transition, and distinct legal transitions from the same state); append-only event ledger trigger plus composite cycle FK proofs; and T3 prototype authentication/authorization: `/v1/*` requires a bearer token (`401`), bootstrap secret rejection, non-admin denial (`403`), membership-gated lifecycle creation/transitions and reads, token-derived ledger actor/role, same-actor replay vs different-actor conflict, spoofed `actor_id` and unheld `actor_role` rejection, membership removal/assignment, token rotation/revocation, SHA-256-only token storage, and explicit multi-role selection.
+
+T3 prototype auth (Verified locally, 2026-12-29): PostgreSQL migration `202612290002_auth.sql` adds `actors`, `actor_tokens`, and `factory_memberships`; opaque tokens (`fb_` + 64 hex) are stored only as SHA-256 hashes and returned once; platform-admin endpoints manage tenants, factories, assets, actors, tokens, and memberships; lifecycle endpoints require a factory membership, derive `actor_id` from the token, and accept optional `actor_id`/`actor_role` body fields only as matching assertion/role selector; reads require membership or platform admin. This is **local prototype auth only**: no production identity provider, session/SSO/MFA, TLS, or production role-governance mapping; the Compose bootstrap default is a local-only dev value. Production auth/identity remains **To verify** (T3 production scope).
 
 Image tags observed locally (with registry digests as observed on 2026-12-29; not production pinning):
 
@@ -427,11 +453,11 @@ Image tags observed locally (with registry digests as observed on 2026-12-29; no
 
 Resolved Rust crate versions recorded from `engine/Cargo.lock`: `sqlx 0.9.1` (`runtime-tokio`, `postgres`, `macros`, `migrate`, `uuid`, `chrono`, `json`, `tls-none`), `redis 1.8.6` (`tokio-comp`, `script`; adds `sha1_smol 1.0.1`), `mongodb 3.11.0` (`default-features = false`; `bson-3`, `compat-3-3-0`, `rustls-tls`) with `bson 3.1.0`, `axum 0.8.9`, `tokio 1.55.1`, `tower 0.5.3`, `hyper 1.13.1`, `http 1.6.0`, `serde 1.0.230`, `serde_json 1.0.157`, `chrono 0.4.46`, `uuid 1.30.0`, `tracing 0.1.45`, `tracing-subscriber 0.3.24`; transitive `aws-lc-sys 0.48.0`, `aws-lc-rs 1.20.0`, `ring 0.17.14`.
 
-Local stack facts: Compose sets dev-only PostgreSQL trust authentication (`POSTGRES_HOST_AUTH_METHOD=trust`) and no secrets; all host ports are bound to `127.0.0.1`; the API container runs as non-root uid/gid `10001`; the container healthcheck runs `/app/factoryboy-api healthcheck`. The local API has no production authentication; `actor_id` and `actor_role` are unverified caller claims and role rejections are workflow rules, not security.
+Local stack facts: Compose sets dev-only PostgreSQL trust authentication (`POSTGRES_HOST_AUTH_METHOD=trust`), no real secrets, and a local-only dev `FB_BOOTSTRAP_TOKEN` default (`factoryboy-local-bootstrap`) that enables `POST /v1/auth/bootstrap`; all host ports are bound to `127.0.0.1`; the API container runs as non-root uid/gid `10001`; the container healthcheck runs `/app/factoryboy-api healthcheck`. The local API uses prototype bearer-token auth with hashed tokens and per-factory memberships; it has no production authentication or identity provider, and the bootstrap default is not a real credential. `bootstrap_disabled` (403 when `FB_BOOTSTRAP_TOKEN` is unset) is implemented but not exercised by the Compose e2e run because Compose sets the dev default.
 
 ## Safety, privacy, and scope limits
 
-- This is a local prototype on synthetic data. It has **no production authentication**; do not expose it publicly or load real customer data.
+- This is a local prototype on synthetic data. It has **local prototype bearer-token auth only, no production authentication or identity provider**; do not expose it publicly or load real customer data.
 - The [Local verification record](#local-verification-record-2026-12-29) is prototype evidence only, not a pilot or independent validation.
 - Never commit secrets, credentials, customer names, phone numbers, production exports, or filled onboarding checklists. Keep local configuration outside the repository.
 - Raw evidence stays in ODK Central (later); PostgreSQL stores source references only. MongoDB stores only derived timeline fields — no raw photos, free-text evidence, phone numbers, or secrets.
@@ -463,6 +489,9 @@ Local stack facts: Compose sets dev-only PostgreSQL trust authentication (`POSTG
 | Term | Meaning |
 | --- | --- |
 | **Tenant / factory** | A paying or pilot customer organization and one plant/site. Isolation is required between tenants and between factories of one tenant. |
+| **Actor** | An authenticated principal (named account or service identity) recorded as `actor_id` on events. In the local prototype slice, actors authenticate with opaque bearer tokens and hold per-factory role memberships; production identity is not implemented. |
+| **Factory membership** | A workflow role (`operator_reporter`, `supervisor_technician`, or `owner_manager`) held by an actor in one tenant/factory scope. Required for lifecycle actions and scoped reads in the local prototype; platform admins bypass factory membership for admin operations and reads. |
+| **Bearer token (prototype)** | Local opaque credential (`fb_` + 64 hex characters) issued once by the local actor/bootstrap API; only its SHA-256 hash is stored. Not a production authentication mechanism. |
 | **Asset** | A machine, line, or maintainable item in a factory's critical asset list; mapped one-to-one with a reusable-never QR label. |
 | **Ticket** | The durable record of one reported breakdown problem for an asset; it can contain multiple work cycles. |
 | **Cycle** | One attempt to acknowledge and resolve a ticket, numbered from 1. Every cycle must be acknowledged before it can be resolved. |

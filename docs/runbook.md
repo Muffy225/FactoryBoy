@@ -66,6 +66,8 @@ The support/onboarding lead performs these during the pilot; record date, checke
 
 ## Credential rotation
 
+**Current implementation note (local prototype only):** the local synthetic-data engine slice has prototype bearer tokens managed by the Rust admin API (`/v1/actors/.../tokens/rotate` and `revoke`; only SHA-256 hashes stored) plus an optional local `FB_BOOTSTRAP_TOKEN` for admin bootstrap. These are localhost-only controls, not a production credential process; production identity, token lifecycle, and secret-manager procedures remain **To verify** before any real deployment.
+
 **Triggers:** scheduled rotation (cadence agreed at setup), team member change, suspected exposure, lost device, vendor requirement, or pilot exit.
 
 1. Identify the credential owner, systems that consume it, and required scope from the private credential inventory (not stored here).

@@ -5,30 +5,37 @@ use std::time::Instant;
 
 use axum::extract::rejection::{JsonRejection, PathRejection};
 use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
-use axum::http::header::{HeaderName, HeaderValue};
+use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use axum::http::request::Parts;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use factoryboy_core::ActorRole;
 use factoryboy_infra::{
-    ApiError, AssetRecord, CommandResponse, EngineStore, FactoryRecord, RateLimitDecision,
-    TenantRecord, TicketSnapshot, TimelineResponse,
+    actor_factory_roles, actor_memberships, assign_membership, authenticate_bearer_token,
+    bootstrap_admin, constant_time_eq, create_actor, factory_exists, remove_membership,
+    revoke_actor_tokens, rotate_actor_token, ApiError, AssetRecord, AuthenticatedActor,
+    CommandResponse, EngineStore,
+    FactoryRecord, RateLimitDecision, TenantRecord, TicketSnapshot, TimelineResponse,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::dto::{
-    CreateAssetBody, CreateFactoryBody, CreateTenantBody, CreateTicketBody, TransitionBody,
+    resolve_lifecycle_role, BootstrapBody, CreateActorBody, CreateAssetBody, CreateFactoryBody,
+    CreateTenantBody, CreateTicketBody, MembershipBody, TransitionBody,
 };
 
-/// Shared application state: the infrastructure store.
+/// Shared application state: the infrastructure store and local bootstrap secret.
 #[derive(Clone)]
 pub struct AppState {
     /// Persistence, Redis, Mongo, and command services.
     pub store: Arc<EngineStore>,
+    /// Optional local-only secret enabling the bootstrap admin endpoint.
+    pub bootstrap_token: Option<String>,
 }
 
 /// HTTP error wrapper implementing `IntoResponse` with the standard JSON shape.
@@ -98,6 +105,75 @@ fn path_rejection_message(rejection: &PathRejection) -> String {
     rejection.body_text()
 }
 
+/// Parses `Authorization: Bearer <token>` (scheme case-insensitive).
+fn parse_bearer(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let mut parts = value.split_whitespace();
+    let scheme = parts.next()?;
+    let token = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("bearer") || parts.next().is_some() {
+        return None;
+    }
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+/// Bearer-token authenticated principal resolved from PostgreSQL.
+pub struct AuthActor(pub AuthenticatedActor);
+
+impl FromRequestParts<AppState> for AuthActor {
+    type Rejection = HttpError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = parse_bearer(&parts.headers).ok_or_else(|| HttpError(ApiError::unauthenticated()))?;
+        let actor = authenticate_bearer_token(&state.store.pg_pool(), token)
+            .await?
+            .ok_or_else(|| HttpError(ApiError::unauthenticated()))?;
+        Ok(AuthActor(actor))
+    }
+}
+
+fn require_admin(actor: &AuthActor) -> Result<(), HttpError> {
+    if actor.0.is_admin {
+        Ok(())
+    } else {
+        Err(HttpError(ApiError::forbidden_simple(
+            "platform admin role required",
+        )))
+    }
+}
+
+/// Admins may read any scope; other actors need a membership in the factory.
+async fn require_scope_reader(
+    state: &AppState,
+    actor: &AuthActor,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+) -> Result<Vec<ActorRole>, HttpError> {
+    if actor.0.is_admin {
+        return Ok(Vec::new());
+    }
+    let roles = actor_factory_roles(
+        &state.store.pg_pool(),
+        &actor.0.actor_id,
+        tenant_id,
+        factory_id,
+    )
+    .await?;
+    if roles.is_empty() {
+        return Err(HttpError(ApiError::forbidden_simple(
+            "actor has no membership in this factory",
+        )));
+    }
+    Ok(roles)
+}
+
 fn engine_abi_version() -> u32 {
     factoryboy_engine_ffi::engine_abi_version()
 }
@@ -139,10 +215,125 @@ async fn readyz(State(state): State<AppState>) -> Response {
     (http_status, Json(body)).into_response()
 }
 
+async fn bootstrap(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<BootstrapBody>,
+) -> Result<(StatusCode, Json<Value>), HttpError> {
+    let Some(configured) = state.bootstrap_token.as_deref() else {
+        return Err(HttpError(ApiError::new(
+            403,
+            "bootstrap_disabled",
+            "bootstrap is disabled because FB_BOOTSTRAP_TOKEN is not set",
+            json!({}),
+        )));
+    };
+    let presented = parse_bearer(&headers).ok_or_else(|| HttpError(ApiError::unauthenticated()))?;
+    if !constant_time_eq(presented, configured) {
+        return Err(HttpError(ApiError::unauthenticated()));
+    }
+    let (actor_id, display_name) = body.into_parts()?;
+    let issued = bootstrap_admin(&state.store.pg_pool(), &actor_id, display_name.as_deref()).await?;
+    Ok((
+        StatusCode::OK,
+        Json(json!({ "actor": issued.actor, "token": issued.token })),
+    ))
+}
+
+async fn create_actor_handler(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiJson(body): ApiJson<CreateActorBody>,
+) -> Result<(StatusCode, Json<Value>), HttpError> {
+    require_admin(&actor)?;
+    let (actor_id, display_name, is_admin) = body.into_parts()?;
+    let issued =
+        create_actor(&state.store.pg_pool(), &actor_id, display_name.as_deref(), is_admin).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "actor": issued.actor, "token": issued.token })),
+    ))
+}
+
+async fn rotate_token_handler(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath(actor_id): ApiPath<String>,
+) -> Result<Json<Value>, HttpError> {
+    require_admin(&actor)?;
+    let token = rotate_actor_token(&state.store.pg_pool(), &actor_id).await?;
+    Ok(Json(json!({ "actor_id": actor_id, "token": token })))
+}
+
+async fn revoke_tokens_handler(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath(actor_id): ApiPath<String>,
+) -> Result<Json<Value>, HttpError> {
+    require_admin(&actor)?;
+    let revoked = revoke_actor_tokens(&state.store.pg_pool(), &actor_id).await?;
+    Ok(Json(json!({ "actor_id": actor_id, "revoked_tokens": revoked })))
+}
+
+async fn list_memberships_handler(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath(actor_id): ApiPath<String>,
+) -> Result<Json<Value>, HttpError> {
+    require_admin(&actor)?;
+    let memberships = actor_memberships(&state.store.pg_pool(), &actor_id).await?;
+    Ok(Json(json!({ "actor_id": actor_id, "memberships": memberships })))
+}
+
+async fn assign_membership_handler(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(body): ApiJson<MembershipBody>,
+) -> Result<Json<Value>, HttpError> {
+    require_admin(&actor)?;
+    let (actor_id, role) = body.into_parts()?;
+    let (record, created) = assign_membership(
+        &state.store.pg_pool(),
+        tenant_id,
+        factory_id,
+        &actor_id,
+        role,
+    )
+    .await?;
+    Ok(Json(json!({ "membership": record, "created": created })))
+}
+
+async fn remove_membership_handler(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id, actor_id, role)): ApiPath<(Uuid, Uuid, String, String)>,
+) -> Result<Json<Value>, HttpError> {
+    require_admin(&actor)?;
+    let role: ActorRole = match role.as_str() {
+        "operator_reporter" => ActorRole::OperatorReporter,
+        "supervisor_technician" => ActorRole::SupervisorTechnician,
+        "owner_manager" => ActorRole::OwnerManager,
+        _ => {
+            return Err(HttpError(ApiError::invalid_request(
+                "role must be operator_reporter, supervisor_technician, or owner_manager",
+            )))
+        }
+    };
+    let removed =
+        remove_membership(&state.store.pg_pool(), tenant_id, factory_id, &actor_id, role).await?;
+    if !removed {
+        return Err(HttpError(ApiError::not_found("membership not found")));
+    }
+    Ok(Json(json!({ "removed": true })))
+}
+
 async fn create_tenant(
     State(state): State<AppState>,
+    actor: AuthActor,
     ApiJson(body): ApiJson<CreateTenantBody>,
 ) -> Result<(StatusCode, Json<TenantRecord>), HttpError> {
+    require_admin(&actor)?;
     let cmd = body.into_command()?;
     let record = state.store.create_tenant(cmd).await?;
     Ok((StatusCode::CREATED, Json(record)))
@@ -150,9 +341,11 @@ async fn create_tenant(
 
 async fn create_factory(
     State(state): State<AppState>,
+    actor: AuthActor,
     ApiPath(tenant_id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<CreateFactoryBody>,
 ) -> Result<(StatusCode, Json<FactoryRecord>), HttpError> {
+    require_admin(&actor)?;
     let cmd = body.into_command(tenant_id)?;
     let record = state.store.create_factory(cmd).await?;
     Ok((StatusCode::CREATED, Json(record)))
@@ -160,9 +353,11 @@ async fn create_factory(
 
 async fn create_asset(
     State(state): State<AppState>,
+    actor: AuthActor,
     ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
     ApiJson(body): ApiJson<CreateAssetBody>,
 ) -> Result<(StatusCode, Json<AssetRecord>), HttpError> {
+    require_admin(&actor)?;
     let cmd = body.into_command(tenant_id, factory_id)?;
     let record = state.store.create_asset(cmd).await?;
     Ok((StatusCode::CREATED, Json(record)))
@@ -170,28 +365,64 @@ async fn create_asset(
 
 async fn create_ticket(
     State(state): State<AppState>,
+    AuthActor(actor): AuthActor,
     ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
     ApiJson(body): ApiJson<CreateTicketBody>,
 ) -> Result<Response, HttpError> {
-    let cmd = body.into_command(tenant_id, factory_id)?;
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    let roles = actor_factory_roles(
+        &state.store.pg_pool(),
+        &actor.actor_id,
+        tenant_id,
+        factory_id,
+    )
+    .await?;
+    let role = resolve_lifecycle_role(
+        body.actor_id.clone(),
+        body.actor_role.clone(),
+        &actor.actor_id,
+        &roles,
+    )?;
+    let cmd = body.into_command(tenant_id, factory_id, actor.actor_id, role)?;
     let response = state.store.create_ticket(cmd).await?;
     Ok(command_response_to_http(response))
 }
 
 async fn transition_ticket(
     State(state): State<AppState>,
+    AuthActor(actor): AuthActor,
     ApiPath((tenant_id, factory_id, ticket_id)): ApiPath<(Uuid, Uuid, Uuid)>,
     ApiJson(body): ApiJson<TransitionBody>,
 ) -> Result<Response, HttpError> {
-    let cmd = body.into_command(tenant_id, factory_id, ticket_id)?;
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    let roles = actor_factory_roles(
+        &state.store.pg_pool(),
+        &actor.actor_id,
+        tenant_id,
+        factory_id,
+    )
+    .await?;
+    let role = resolve_lifecycle_role(
+        body.actor_id.clone(),
+        body.actor_role.clone(),
+        &actor.actor_id,
+        &roles,
+    )?;
+    let cmd = body.into_command(tenant_id, factory_id, ticket_id, actor.actor_id, role)?;
     let response = state.store.transition_ticket(cmd).await?;
     Ok(command_response_to_http(response))
 }
 
 async fn get_ticket(
     State(state): State<AppState>,
+    actor: AuthActor,
     ApiPath((tenant_id, factory_id, ticket_id)): ApiPath<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<TicketSnapshot>, HttpError> {
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
     let snapshot = state
         .store
         .get_ticket(tenant_id, factory_id, ticket_id)
@@ -201,8 +432,10 @@ async fn get_ticket(
 
 async fn get_timeline(
     State(state): State<AppState>,
+    actor: AuthActor,
     ApiPath((tenant_id, factory_id, ticket_id)): ApiPath<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<TimelineResponse>, HttpError> {
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
     let response = state
         .store
         .get_timeline(tenant_id, factory_id, ticket_id)
@@ -301,8 +534,24 @@ pub fn build_router(state: AppState) -> Router {
     let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/v1/auth/bootstrap", post(bootstrap))
+        .route("/v1/actors", post(create_actor_handler))
+        .route("/v1/actors/{actor_id}/tokens/rotate", post(rotate_token_handler))
+        .route("/v1/actors/{actor_id}/tokens/revoke", post(revoke_tokens_handler))
+        .route(
+            "/v1/actors/{actor_id}/memberships",
+            get(list_memberships_handler),
+        )
         .route("/v1/tenants", post(create_tenant))
         .route("/v1/tenants/{tenant_id}/factories", post(create_factory))
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/memberships",
+            post(assign_membership_handler),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/memberships/{actor_id}/{role}",
+            delete(remove_membership_handler),
+        )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/assets",
             post(create_asset),

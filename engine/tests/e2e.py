@@ -18,6 +18,7 @@ import threading
 import time
 import traceback
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -27,8 +28,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 BASE_URL = os.environ.get("FB_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
 RATE_LIMIT = int(os.environ.get("FB_RATE_LIMIT_PER_MINUTE", "120"))
+BOOTSTRAP_TOKEN = os.environ.get("FB_BOOTSTRAP_TOKEN", "factoryboy-local-bootstrap")
+ADMIN_ACTOR_ID = "e2e-admin"
 BODY_TIMEOUT = 20.0
 OMIT = object()
+NO_AUTH = object()
+VALID_ROLES = ("operator_reporter", "supervisor_technician", "owner_manager")
+
+AUTH_LOCK = threading.RLock()
+AUTH_STATE = {"admin_token": None, "tokens": {}, "memberships": set()}
 
 
 class HttpResponse:
@@ -70,7 +78,7 @@ def section(title: str) -> None:
     print(f"[section] {title}", flush=True)
 
 
-def http(
+def _send(
     method: str,
     path: str,
     payload=None,
@@ -95,6 +103,141 @@ def http(
     except urllib.error.HTTPError as exc:
         headers_out = {key.lower(): value for key, value in exc.headers.items()}
         return HttpResponse(exc.code, headers_out, exc.read())
+
+
+def bootstrap_admin() -> str:
+    with AUTH_LOCK:
+        if AUTH_STATE["admin_token"]:
+            return AUTH_STATE["admin_token"]
+        resp = _send(
+            "POST",
+            "/v1/auth/bootstrap",
+            payload={"actor_id": ADMIN_ACTOR_ID, "display_name": "E2E Local Admin"},
+            headers={"Authorization": f"Bearer {BOOTSTRAP_TOKEN}"},
+        )
+        if resp.status != 200 or not isinstance(resp.json, dict) or "token" not in resp.json:
+            raise RuntimeError(f"bootstrap failed: {resp.status} {resp.text()}")
+        AUTH_STATE["admin_token"] = resp.json["token"]
+        return AUTH_STATE["admin_token"]
+
+
+def _admin_headers() -> dict:
+    return {"Authorization": f"Bearer {bootstrap_admin()}"}
+
+
+def _valid_actor_ref(actor_id) -> bool:
+    return (
+        isinstance(actor_id, str)
+        and 1 <= len(actor_id) <= 200
+        and not any(ch.isspace() or ord(ch) < 32 for ch in actor_id)
+    )
+
+
+def ensure_actor_token(actor_id: str) -> str:
+    with AUTH_LOCK:
+        if actor_id in AUTH_STATE["tokens"]:
+            return AUTH_STATE["tokens"][actor_id]
+        resp = _send(
+            "POST",
+            "/v1/actors",
+            payload={"actor_id": actor_id},
+            headers=_admin_headers(),
+        )
+        if resp.status == 409:
+            quoted = urllib.parse.quote(actor_id, safe="")
+            resp = _send(
+                "POST",
+                f"/v1/actors/{quoted}/tokens/rotate",
+                headers=_admin_headers(),
+            )
+        if resp.status not in (200, 201) or not isinstance(resp.json, dict):
+            raise RuntimeError(f"ensure actor {actor_id} failed: {resp.status} {resp.text()}")
+        token = resp.json["token"]
+        AUTH_STATE["tokens"][actor_id] = token
+        return token
+
+
+_SCOPE_RE = None
+
+
+def _scope_from_path(path: str):
+    global _SCOPE_RE
+    if _SCOPE_RE is None:
+        import re
+
+        _SCOPE_RE = re.compile(r"^/v1/tenants/([^/]+)/factories/([^/]+)/")
+    match = _SCOPE_RE.match(path)
+    if not match:
+        return None
+    tenant_id, factory_id = match.group(1), match.group(2)
+    try:
+        uuid.UUID(tenant_id)
+        uuid.UUID(factory_id)
+    except ValueError:
+        return None
+    return tenant_id, factory_id
+
+
+def ensure_membership(tenant_id: str, factory_id: str, actor_id: str, role) -> None:
+    if role not in VALID_ROLES:
+        return
+    key = (tenant_id, factory_id, actor_id, role)
+    with AUTH_LOCK:
+        if key in AUTH_STATE["memberships"]:
+            return
+        resp = _send(
+            "POST",
+            f"/v1/tenants/{tenant_id}/factories/{factory_id}/memberships",
+            payload={"actor_id": actor_id, "role": role},
+            headers=_admin_headers(),
+        )
+        if resp.status == 404:
+            # Scope does not exist; negative scope tests expect the API's
+            # own not_found response rather than a harness failure.
+            return
+        if resp.status != 200:
+            raise RuntimeError(
+                f"ensure membership {key} failed: {resp.status} {resp.text()}"
+            )
+        AUTH_STATE["memberships"].add(key)
+
+
+def http(
+    method: str,
+    path: str,
+    payload=None,
+    raw_body=None,
+    headers=None,
+    timeout: float = BODY_TIMEOUT,
+    token=OMIT,
+) -> HttpResponse:
+    hdrs = dict(headers or {})
+    has_auth = any(key.lower() == "authorization" for key in hdrs)
+    if not has_auth:
+        if token is NO_AUTH:
+            pass
+        elif token is not OMIT:
+            hdrs["Authorization"] = f"Bearer {token}"
+        elif path.startswith("/v1/"):
+            chosen = None
+            if isinstance(payload, dict):
+                actor_id = payload.get("actor_id")
+                if _valid_actor_ref(actor_id) and actor_id != ADMIN_ACTOR_ID:
+                    chosen = ensure_actor_token(actor_id)
+                    scope = _scope_from_path(path)
+                    if scope is not None:
+                        ensure_membership(
+                            scope[0], scope[1], actor_id, payload.get("actor_role")
+                        )
+            hdrs["Authorization"] = f"Bearer {chosen or bootstrap_admin()}"
+    return _send(
+        method,
+        path,
+        payload=payload,
+        raw_body=raw_body,
+        headers=hdrs,
+        timeout=timeout,
+    )
 
 
 def compose(*args: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
@@ -865,7 +1008,7 @@ def run_suite() -> None:
     assert_error(
         http(
             "POST",
-            f"/v1/tenants/{tenant_a}/factories/{factory_b}/tickets",
+            f"/v1/tenants/{tenant_b}/factories/{factory_b}/tickets",
             t1_create_payload,
         ),
         409,
@@ -2986,6 +3129,421 @@ def run_suite() -> None:
         psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{orphan_event}'"),
         "0",
         "orphan ledger insert left no row",
+    )
+
+
+    # ------------------------------------------------------------------ 13
+    section("13. T3 authentication, memberships, and lifecycle identity")
+    import hashlib
+
+    # Public health stays unauthenticated; everything under /v1 requires a token.
+    resp = http("GET", "/healthz", token=NO_AUTH)
+    CHECKS.eq(resp.status, 200, "healthz works without auth")
+    resp = _send("POST", "/v1/tenants", payload={"name": f"NoAuth {rid}"})
+    assert_error(resp, 401, "unauthenticated", "tenant create without token")
+    resp = _send(
+        "POST",
+        "/v1/tenants",
+        payload={"name": f"BadToken {rid}"},
+        headers={"Authorization": "Bearer not-a-real-token"},
+    )
+    assert_error(resp, 401, "unauthenticated", "tenant create with bogus token")
+    resp = _send(
+        "POST",
+        "/v1/auth/bootstrap",
+        payload={"actor_id": "x"},
+        headers={"Authorization": "Bearer wrong-bootstrap-secret"},
+    )
+    assert_error(resp, 401, "unauthenticated", "bootstrap rejects wrong secret")
+
+    admin_token = bootstrap_admin()
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+
+    resp = http("POST", "/v1/tenants", tenant_payload(f"Tenant Auth {rid}"), token=admin_token)
+    CHECKS.eq(resp.status, 201, "admin creates auth tenant")
+    tenant_t3 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t3}/factories",
+        factory_payload(f"Factory Auth A {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "admin creates auth factory A")
+    factory_t3_a = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t3}/factories",
+        factory_payload(f"Factory Auth B {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "admin creates auth factory B")
+    factory_t3_b = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t3}/factories/{factory_t3_a}/assets",
+        asset_payload(f"Asset Auth {rid}", f"QR-AUTH-{rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "admin creates auth asset")
+    asset_t3 = resp.json["id"]
+
+    op_actor = f"t3-op-{rid}"
+    sup_actor = f"t3-sup-{rid}"
+    owner_actor = f"t3-owner-{rid}"
+
+    def create_actor(actor_id, is_admin=False):
+        return _send(
+            "POST",
+            "/v1/actors",
+            payload={"actor_id": actor_id, "is_admin": is_admin},
+            headers=admin_headers,
+        )
+
+    resp = create_actor(op_actor)
+    CHECKS.eq(resp.status, 201, "create operator actor")
+    op_token = resp.json["token"]
+    CHECKS.ok(op_token.startswith("fb_") and len(op_token) > 60, "opaque token format")
+    CHECKS.eq(resp.json["actor"].get("is_admin"), False, "operator is not admin")
+    assert_error(create_actor(op_actor), 409, "actor_exists", "duplicate actor id")
+
+    sup_token = create_actor(sup_actor).json["token"]
+    owner_token = create_actor(owner_actor).json["token"]
+
+    # Non-admin cannot create tenants or actors.
+    op_headers = {"Authorization": f"Bearer {op_token}"}
+    sup_headers = {"Authorization": f"Bearer {sup_token}"}
+    owner_headers = {"Authorization": f"Bearer {owner_token}"}
+    resp = http("POST", "/v1/tenants", tenant_payload(f"Denied {rid}"), token=op_token)
+    assert_error(resp, 403, "forbidden", "non-admin tenant creation denied")
+    resp = _send(
+        "POST",
+        "/v1/actors",
+        payload={"actor_id": f"t3-denied-{rid}"},
+        headers=op_headers,
+    )
+    assert_error(resp, 403, "forbidden", "non-admin actor creation denied")
+
+    # Lifecycle endpoints reject actors without a membership in the factory.
+    t3_ticket_payload = {
+        "event_id": f"{prefix}-auth-create",
+        "asset_id": asset_t3,
+        "occurred_at": ts(700),
+    }
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t3}/factories/{factory_t3_a}/tickets",
+        t3_ticket_payload,
+        token=op_token,
+    )
+    assert_error(resp, 403, "forbidden", "no membership cannot create ticket")
+
+    for role, actor in (
+        ("operator_reporter", op_actor),
+        ("supervisor_technician", sup_actor),
+        ("owner_manager", owner_actor),
+    ):
+        resp = http(
+            "POST",
+            f"/v1/tenants/{tenant_t3}/factories/{factory_t3_a}/memberships",
+            {"actor_id": actor, "role": role},
+            token=admin_token,
+        )
+        CHECKS.eq(resp.status, 200, f"assign {role}")
+        CHECKS.eq(resp.json.get("created"), True, f"membership created {role}")
+
+    resp = http(
+        "GET",
+        f"/v1/actors/{op_actor}/memberships",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "list actor memberships")
+    CHECKS.eq(len(resp.json.get("memberships", [])), 1, "one op membership")
+
+    # Actor identity comes from the token even when the body omits actor fields.
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t3}/factories/{factory_t3_a}/tickets",
+        t3_ticket_payload,
+        token=op_token,
+    )
+    body = assert_applied(resp, 201, t3_ticket_payload["event_id"], False, "auth ticket create")
+    t3_ticket = body["ticket"]["id"]
+    CHECKS.eq(
+        psql(
+            "SELECT actor_id || '|' || actor_role FROM event_ledger "
+            f"WHERE event_id = '{t3_ticket_payload['event_id']}'"
+        ),
+        f"{op_actor}|operator_reporter",
+        "ledger actor derived from operator token",
+    )
+
+    # Same event_id with the same principal replays; a different principal conflicts.
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t3}/factories/{factory_t3_a}/tickets",
+        t3_ticket_payload,
+        token=op_token,
+    )
+    assert_applied(resp, 200, t3_ticket_payload["event_id"], True, "auth create replay")
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t3}/factories/{factory_t3_a}/tickets",
+        t3_ticket_payload,
+        token=sup_token,
+    )
+    assert_error(resp, 409, "event_id_conflict", "same event_id different token conflicts")
+
+    # Spoofed actor identity or unheld role is rejected.
+    spoofed = {
+        "event_id": f"{prefix}-auth-spoof",
+        "event_type": "ticket.acknowledged",
+        "actor_id": sup_actor,
+        "actor_role": "supervisor_technician",
+        "occurred_at": ts(710),
+        "expected_status": "New",
+        "expected_cycle_no": 1,
+    }
+    resp = http(
+        "POST",
+        ticket_path(tenant_t3, factory_t3_a, t3_ticket) + "/transitions",
+        spoofed,
+        token=op_token,
+    )
+    assert_error(resp, 403, "forbidden", "token actor cannot claim another actor_id")
+    wrong_role = dict(spoofed)
+    wrong_role["actor_id"] = op_actor
+    resp = http(
+        "POST",
+        ticket_path(tenant_t3, factory_t3_a, t3_ticket) + "/transitions",
+        wrong_role,
+        token=op_token,
+    )
+    assert_error(resp, 403, "forbidden", "token actor cannot claim unheld role")
+
+    # Normal lifecycle with token-derived roles: ack (supervisor), resolve (supervisor), verify (owner).
+    ack_event = f"{prefix}-auth-ack"
+    resp = http(
+        "POST",
+        ticket_path(tenant_t3, factory_t3_a, t3_ticket) + "/transitions",
+        {
+            "event_id": ack_event,
+            "event_type": "ticket.acknowledged",
+            "occurred_at": ts(720),
+            "expected_status": "New",
+            "expected_cycle_no": 1,
+        },
+        token=sup_token,
+    )
+    assert_applied(resp, 200, ack_event, False, "auth supervisor ack")
+    CHECKS.eq(
+        psql(
+            "SELECT actor_id || '|' || actor_role FROM event_ledger "
+            f"WHERE event_id = '{ack_event}'"
+        ),
+        f"{sup_actor}|supervisor_technician",
+        "ledger actor derived from supervisor token",
+    )
+    resolve_event = f"{prefix}-auth-resolve"
+    resp = http(
+        "POST",
+        ticket_path(tenant_t3, factory_t3_a, t3_ticket) + "/transitions",
+        {
+            "event_id": resolve_event,
+            "event_type": "ticket.resolved",
+            "occurred_at": ts(730),
+            "expected_status": "Acknowledged",
+            "expected_cycle_no": 1,
+        },
+        token=sup_token,
+    )
+    assert_applied(resp, 200, resolve_event, False, "auth supervisor resolve")
+    verify_event = f"{prefix}-auth-verify"
+    resp = http(
+        "POST",
+        ticket_path(tenant_t3, factory_t3_a, t3_ticket) + "/transitions",
+        {
+            "event_id": verify_event,
+            "event_type": "ticket.verified",
+            "occurred_at": ts(740),
+            "expected_status": "Resolved",
+            "expected_cycle_no": 1,
+        },
+        token=owner_token,
+    )
+    assert_applied(resp, 200, verify_event, False, "auth owner verify")
+    CHECKS.eq(
+        psql(
+            "SELECT actor_id || '|' || actor_role FROM event_ledger "
+            f"WHERE event_id = '{verify_event}'"
+        ),
+        f"{owner_actor}|owner_manager",
+        "ledger actor derived from owner token",
+    )
+
+    # Reads require membership unless the actor is a platform admin.
+    resp = http("GET", ticket_path(tenant_t3, factory_t3_a, t3_ticket), token=op_token)
+    CHECKS.eq(resp.status, 200, "member reads ticket")
+    resp = http("GET", ticket_path(tenant_t3, factory_t3_a, t3_ticket), token=admin_token)
+    CHECKS.eq(resp.status, 200, "admin reads any ticket")
+    resp = http(
+        "GET",
+        ticket_path(tenant_t3, factory_t3_b, t3_ticket),
+        token=op_token,
+    )
+    assert_error(resp, 403, "forbidden", "cross-factory read denied")
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t3}/factories/{factory_t3_b}/tickets",
+        {
+            "event_id": f"{prefix}-auth-cross-create",
+            "asset_id": asset_t3,
+            "occurred_at": ts(750),
+        },
+        token=op_token,
+    )
+    assert_error(resp, 403, "forbidden", "cross-factory ticket create denied")
+    resp = http(
+        "POST",
+        ticket_path(tenant_t3, factory_t3_a, t3_ticket) + "/transitions",
+        {
+            "event_id": f"{prefix}-auth-noauth",
+            "event_type": "ticket.still_down",
+            "occurred_at": ts(760),
+            "expected_status": "Verified",
+            "expected_cycle_no": 1,
+        },
+        token=NO_AUTH,
+    )
+    assert_error(resp, 401, "unauthenticated", "transition without token")
+
+    # Membership removal revokes scope access; membership assignment restores it.
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t3}/factories/{factory_t3_b}/memberships",
+        {"actor_id": op_actor, "role": "operator_reporter"},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "assign op in factory B")
+    resp = http("GET", ticket_path(tenant_t3, factory_t3_b, t3_ticket), token=op_token)
+    assert_error(resp, 404, "not_found", "member passes authz then sees scope 404")
+    quoted_op = urllib.parse.quote(op_actor, safe="")
+    resp = http(
+        "DELETE",
+        f"/v1/tenants/{tenant_t3}/factories/{factory_t3_b}/memberships/{quoted_op}/operator_reporter",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "remove op membership in factory B")
+    resp = http("GET", ticket_path(tenant_t3, factory_t3_b, t3_ticket), token=op_token)
+    assert_error(resp, 403, "forbidden", "removed membership denies access")
+
+    # Token rotation and revocation.
+    rot_actor = f"t3-rot-{rid}"
+    salt = create_actor(rot_actor)
+    CHECKS.eq(salt.status, 201, "create rotate actor")
+    rot_token1 = salt.json["token"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t3}/factories/{factory_t3_a}/memberships",
+        {"actor_id": rot_actor, "role": "operator_reporter"},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "assign rotate actor")
+    resp = http(
+        "GET",
+        ticket_path(tenant_t3, factory_t3_a, t3_ticket),
+        token=rot_token1,
+    )
+    CHECKS.eq(resp.status, 200, "rotated actor initial token works")
+    quoted_rot = urllib.parse.quote(rot_actor, safe="")
+    resp = http(
+        "POST",
+        f"/v1/actors/{quoted_rot}/tokens/rotate",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "rotate token")
+    rot_token2 = resp.json["token"]
+    CHECKS.ok(rot_token2 != rot_token1, "rotated token differs")
+    resp = http(
+        "GET",
+        ticket_path(tenant_t3, factory_t3_a, t3_ticket),
+        token=rot_token1,
+    )
+    assert_error(resp, 401, "unauthenticated", "old token rejected after rotate")
+    resp = http(
+        "GET",
+        ticket_path(tenant_t3, factory_t3_a, t3_ticket),
+        token=rot_token2,
+    )
+    CHECKS.eq(resp.status, 200, "new token works after rotate")
+    resp = http(
+        "POST",
+        f"/v1/actors/{quoted_rot}/tokens/revoke",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "revoke tokens")
+    CHECKS.ok(resp.json.get("revoked_tokens", 0) >= 1, "revoked at least one token")
+    resp = http(
+        "GET",
+        ticket_path(tenant_t3, factory_t3_a, t3_ticket),
+        token=rot_token2,
+    )
+    assert_error(resp, 401, "unauthenticated", "token rejected after revoke")
+
+    # Tokens are stored only as SHA-256 hashes.
+    row_hash = psql(
+        "SELECT token_hash FROM actor_tokens "
+        f"WHERE actor_id = '{op_actor}' AND revoked_at IS NULL LIMIT 1"
+    )
+    CHECKS.eq(
+        row_hash,
+        hashlib.sha256(op_token.encode("utf-8")).hexdigest(),
+        "stored token hash is SHA-256 of bearer token",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM actor_tokens WHERE token_hash = '{op_token}'"),
+        "0",
+        "plaintext token is not stored",
+    )
+
+    # Multi-role actor must select a held role explicitly.
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t3}/factories/{factory_t3_a}/memberships",
+        {"actor_id": op_actor, "role": "owner_manager"},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "assign second role to op")
+    multi_event = f"{prefix}-auth-multi"
+    base_resolve = {
+        "event_id": multi_event,
+        "event_type": "ticket.reopened",
+        "occurred_at": ts(770),
+        "expected_status": "Verified",
+        "expected_cycle_no": 1,
+        "reason": "recurrence",
+    }
+    resp = http(
+        "POST",
+        ticket_path(tenant_t3, factory_t3_a, t3_ticket) + "/transitions",
+        base_resolve,
+        token=op_token,
+    )
+    assert_error(resp, 400, "invalid_request", "multi-role needs explicit actor_role")
+    with_role = dict(base_resolve, actor_role="owner_manager")
+    resp = http(
+        "POST",
+        ticket_path(tenant_t3, factory_t3_a, t3_ticket) + "/transitions",
+        with_role,
+        token=op_token,
+    )
+    assert_applied(resp, 200, multi_event, False, "multi-role explicit selection applied")
+    CHECKS.eq(
+        psql(
+            "SELECT actor_role FROM event_ledger "
+            f"WHERE event_id = '{multi_event}'"
+        ),
+        "owner_manager",
+        "explicit selected role recorded",
     )
 
 

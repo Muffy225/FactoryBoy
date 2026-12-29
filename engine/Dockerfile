@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1
 # Local prototype image for the FactoryBoy engine (Rust API + C++ engine).
-# Not a production/pilot deployment image: no auth, synthetic data only.
+# Not a production/pilot deployment image: local prototype bearer-token auth
+# only, synthetic data only.
 
 FROM rust:1.101.0-bookworm AS builder
 

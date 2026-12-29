@@ -82,12 +82,52 @@ fn parse_actor_id(raw: &str) -> Result<String, ApiError> {
     if trimmed.is_empty()
         || trimmed.chars().count() > MAX_NAME_CHARS
         || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
     {
         return Err(ApiError::invalid_request(
-            "actor_id must be 1..=200 characters without control characters",
+            "actor_id must be 1..=200 non-whitespace characters without control characters",
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Resolves the effective workflow role for an authenticated actor in one
+/// factory. Actor identity always comes from the bearer token; an optional
+/// `actor_id` body field is only checked for agreement, and an optional
+/// `actor_role` body field must match a membership held by that actor.
+pub fn resolve_lifecycle_role(
+    claimed_actor_id: Option<String>,
+    requested_role: Option<String>,
+    authenticated_actor_id: &str,
+    member_roles: &[ActorRole],
+) -> Result<ActorRole, ApiError> {
+    if let Some(raw_id) = claimed_actor_id.as_deref() {
+        let claimed = parse_actor_id(raw_id)?;
+        if claimed != authenticated_actor_id {
+            return Err(ApiError::forbidden_simple(
+                "actor_id does not match the authenticated actor",
+            ));
+        }
+    }
+    if let Some(raw) = requested_role {
+        let requested = parse_actor_role(&raw)?;
+        if !member_roles.contains(&requested) {
+            return Err(ApiError::forbidden(
+                "actor_role is not held by this actor in this factory",
+                serde_json::json!({ "actor_role": raw }),
+            ));
+        }
+        return Ok(requested);
+    }
+    match member_roles {
+        [] => Err(ApiError::forbidden_simple(
+            "actor holds no role in this factory",
+        )),
+        [single] => Ok(*single),
+        _ => Err(ApiError::invalid_request(
+            "actor_role is required when the actor holds multiple roles in this factory",
+        )),
+    }
 }
 
 fn parse_occurred_at(raw: &str) -> Result<DateTime<Utc>, ApiError> {
@@ -257,10 +297,12 @@ pub struct CreateTicketBody {
     pub event_id: String,
     /// Asset UUID string.
     pub asset_id: String,
-    /// Caller-claimed actor ID.
-    pub actor_id: String,
-    /// Caller-claimed role.
-    pub actor_role: String,
+    /// Optional actor ID assertion; must match the authenticated token actor.
+    #[serde(default)]
+    pub actor_id: Option<String>,
+    /// Optional role selector; must be a role the actor holds in the factory.
+    #[serde(default)]
+    pub actor_role: Option<String>,
     /// RFC 3339 event time with timezone.
     pub occurred_at: String,
     /// Optional source submission reference.
@@ -272,11 +314,14 @@ pub struct CreateTicketBody {
 }
 
 impl CreateTicketBody {
-    /// Validates and builds the creation command for a factory scope.
+    /// Validates and builds the creation command for a factory scope using
+    /// the authenticated actor ID and resolved role.
     pub fn into_command(
         self,
         tenant_id: Uuid,
         factory_id: Uuid,
+        actor_id: String,
+        actor_role: ActorRole,
     ) -> Result<CreateTicketCommand, ApiError> {
         let asset_id = Uuid::parse_str(&self.asset_id)
             .map_err(|_| ApiError::invalid_request("asset_id must be a UUID"))?;
@@ -285,8 +330,8 @@ impl CreateTicketBody {
             factory_id,
             asset_id,
             event_id: parse_event_id(&self.event_id)?,
-            actor_id: parse_actor_id(&self.actor_id)?,
-            actor_role: parse_actor_role(&self.actor_role)?,
+            actor_id,
+            actor_role,
             occurred_at: parse_occurred_at(&self.occurred_at)?,
             source_submission_id: optional_source_ref(
                 self.source_submission_id,
@@ -308,10 +353,12 @@ pub struct TransitionBody {
     pub event_id: String,
     /// Transition event type.
     pub event_type: String,
-    /// Caller-claimed actor ID.
-    pub actor_id: String,
-    /// Caller-claimed role.
-    pub actor_role: String,
+    /// Optional actor ID assertion; must match the authenticated token actor.
+    #[serde(default)]
+    pub actor_id: Option<String>,
+    /// Optional role selector; must be a role the actor holds in the factory.
+    #[serde(default)]
+    pub actor_role: Option<String>,
     /// RFC 3339 event time with timezone.
     pub occurred_at: String,
     /// Expected current status.
@@ -330,12 +377,15 @@ pub struct TransitionBody {
 }
 
 impl TransitionBody {
-    /// Validates and builds the transition command for a ticket scope.
+    /// Validates and builds the transition command for a ticket scope using
+    /// the authenticated actor ID and resolved role.
     pub fn into_command(
         self,
         tenant_id: Uuid,
         factory_id: Uuid,
         ticket_id: Uuid,
+        actor_id: String,
+        actor_role: ActorRole,
     ) -> Result<TransitionCommand, ApiError> {
         let event_type = parse_transition_event_type(&self.event_type)?;
         let expected_status = parse_ticket_status(&self.expected_status)?;
@@ -352,8 +402,8 @@ impl TransitionBody {
             ticket_id,
             event_id: parse_event_id(&self.event_id)?,
             event_type,
-            actor_id: parse_actor_id(&self.actor_id)?,
-            actor_role: parse_actor_role(&self.actor_role)?,
+            actor_id,
+            actor_role,
             occurred_at: parse_occurred_at(&self.occurred_at)?,
             expected_status,
             expected_cycle_no,
@@ -367,5 +417,68 @@ impl TransitionBody {
                 "source_form_version",
             )?,
         })
+    }
+}
+
+/// `POST /v1/auth/bootstrap` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootstrapBody {
+    /// Actor ID for the bootstrap platform administrator.
+    pub actor_id: String,
+    /// Optional display name.
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+impl BootstrapBody {
+    /// Validates the actor ID and optional display name.
+    pub fn into_parts(self) -> Result<(String, Option<String>), ApiError> {
+        Ok((
+            parse_actor_id(&self.actor_id)?,
+            optional_source_ref(self.display_name, "display_name")?,
+        ))
+    }
+}
+
+/// `POST /v1/actors` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateActorBody {
+    /// Unique actor ID.
+    pub actor_id: String,
+    /// Optional display name.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Whether the actor is a platform administrator.
+    #[serde(default)]
+    pub is_admin: bool,
+}
+
+impl CreateActorBody {
+    /// Validates actor fields.
+    pub fn into_parts(self) -> Result<(String, Option<String>, bool), ApiError> {
+        Ok((
+            parse_actor_id(&self.actor_id)?,
+            optional_source_ref(self.display_name, "display_name")?,
+            self.is_admin,
+        ))
+    }
+}
+
+/// `POST .../memberships` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipBody {
+    /// Actor receiving or losing the role.
+    pub actor_id: String,
+    /// Workflow role name.
+    pub role: String,
+}
+
+impl MembershipBody {
+    /// Validates actor ID and workflow role.
+    pub fn into_parts(self) -> Result<(String, ActorRole), ApiError> {
+        Ok((parse_actor_id(&self.actor_id)?, parse_actor_role(&self.role)?))
     }
 }
