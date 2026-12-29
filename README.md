@@ -37,7 +37,7 @@ The narrow two-week pilot hypothesis:
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| Documentation scaffold, ADRs, local skills, repository checker | **Present and checked** | `python tools/check_repo.py` passes. |
+| Documentation scaffold, ADRs, repository checker | **Present and checked** | `python tools/check_repo.py` passes. |
 | C++ transition module (`engine/native/engine`) | **Implemented; native tests pass locally (2026-12-29)** | Pure C ABI v1; exhaustive transition matrix, input validation, null-pointer and cycle/reason checks; 10,012 C++ checks passed. |
 | Rust FFI wrapper (`engine/crates/engine-ffi`) and complete C++ transition coverage | **Implemented; tests pass locally (2026-12-29)** | Links the C++ static library on Windows GNU; layout/FFI tests pass; build/test binary needs no MinGW C++ runtime DLLs. |
 | Rust workspace (`core`, `engine-ffi`, `infra`, `api`) | **Implemented locally; 27 Rust tests pass (2026-12-29)** | `core` 19 tests (7 digest + 6 transitions + 6 wire), `engine-ffi` 7, `infra` projection sanitization 1. |
@@ -136,7 +136,6 @@ Roles are **proposed** and unverified. The local vertical slice has **no product
 
 | Path | Purpose |
 | --- | --- |
-| [AGENTS.md](AGENTS.md) | Read order, source-of-truth precedence, guardrails, and verification for agents/contributors. |
 | [docs/README.md](docs/README.md) | Documentation index. |
 | [docs/mvp-scope.md](docs/mvp-scope.md) | Pilot scope, workflow states/roles, evidence rules, PM minimum, metrics, acceptance scenarios, gates. |
 | [docs/architecture.md](docs/architecture.md) | System context, ownership matrix, engine slice contract, idempotency, security, deployment, verification register. |
@@ -145,7 +144,6 @@ Roles are **proposed** and unverified. The local vertical slice has **no product
 | [docs/decisions/0001-stack.md](docs/decisions/0001-stack.md) | ADR for the proposed pilot stack (partially superseded by 0002). |
 | [docs/decisions/0002-engine-service.md](docs/decisions/0002-engine-service.md) | ADR for the Rust API + C++ engine, database roles, ownership and no-dual-write rules. |
 | [templates/pilot-onboarding.md](templates/pilot-onboarding.md) | Blank per-pilot onboarding checklist; copy outside the repo before filling. |
-| [.opencode/README.md](.opencode/README.md) | Local skills index and OpenCode configuration notes. |
 | [tools/README.md](tools/README.md) | Repository checker coverage, limitations, and indexing notes. |
 | [tools/check_repo.py](tools/check_repo.py) | Read-only stdlib repository checker. |
 | [engine/Cargo.toml](engine/Cargo.toml) | Rust workspace manifest for the engine crates. |
@@ -182,7 +180,7 @@ From the repository root:
 python tools/check_repo.py
 ```
 
-Checks required files, `opencode.json`, skill frontmatter, local Markdown links, env hygiene, and a limited secret scan. It must end with `Result: PASS (all checks passed)`.
+Checks required files, local Markdown links, env hygiene, and a limited secret scan. It must end with `Result: PASS (all checks passed)`.
 
 ### 2. Run the C++ engine tests (verified: 10,012 checks, 0 failures)
 
@@ -411,7 +409,7 @@ Commands and outcomes:
 | Rust workspace build | From `engine`: `cargo build --workspace` (recorded during engine implementation workstream) | PASS |
 | Compose stack | `docker compose down -v` then `docker compose up -d --build`; `docker compose ps` | All 4 services healthy (`api`, `postgres`, `redis`, `mongo`); loopback ports `127.0.0.1:8080/5432/6379/27017`; stack left running healthy |
 | End-to-end tests | `python engine/tests/e2e.py` (stack up) | PASS — `1470 checks passed`, sections 1–12 |
-| Repository check | `python tools/check_repo.py` | PASS — 22/22 required files; 4/4 skill frontmatter; 211 local links checked in 16 Markdown files; env hygiene; 61 text files scanned |
+| Repository check | `python tools/check_repo.py` | PASS — 15/15 required files; 134 local links checked in 10 Markdown files; env hygiene; 54 text files scanned |
 | API walkthrough | Synthetic PowerShell tenant/factory/asset/ticket create, create replay, acknowledge, ticket GET, timeline GET against the running local stack | PASS — `201`/`200`/`200 Idempotent-Replay: true`, version 2 after acknowledge, derived timeline returned two events after projection delay |
 
 Local e2e coverage (sections 1–12): health/readiness; tenant/factory/asset creation with conflicts and validation; ticket creation, replay, and payload-digest conflict; happy path plus replay of an old acknowledgement; full lifecycle with domain rejections, ledger replay, and multi-cycle history; tenant/factory scoping and 404/400 behavior; PostgreSQL invariants via `psql`; MongoDB timeline projection and idempotency; Redis fixed-window rate limiting; Redis fail-open plus MongoDB outage catch-up and poison outbox-row isolation; concurrent duplicate `event_id` (simultaneous identical creation, identical transition, and distinct legal transitions from the same state); and append-only event ledger trigger plus composite cycle FK proofs.
@@ -444,7 +442,6 @@ Local stack facts: Compose sets dev-only PostgreSQL trust authentication (`POSTG
 
 ## Documentation map
 
-- [AGENTS.md](AGENTS.md) — read order, source-of-truth precedence, guardrails, verification.
 - [docs/README.md](docs/README.md) — full documentation index.
 - [docs/mvp-scope.md](docs/mvp-scope.md) — pilot scope, workflow, roles, evidence, PM, metrics, acceptance scenarios.
 - [docs/architecture.md](docs/architecture.md) — system architecture, ownership, event contract, security, deployment, verification register (T1–T17).
@@ -452,7 +449,6 @@ Local stack facts: Compose sets dev-only PostgreSQL trust authentication (`POSTG
 - [docs/runbook.md](docs/runbook.md) — draft operating procedures.
 - [docs/decisions/0001-stack.md](docs/decisions/0001-stack.md) — proposed pilot stack.
 - [docs/decisions/0002-engine-service.md](docs/decisions/0002-engine-service.md) — proposed engine service and ownership (local slice implementation status noted).
-- [.opencode/README.md](.opencode/README.md) — local skills index.
 - [tools/README.md](tools/README.md) — repository checker details.
 
 ## Documentation conventions

@@ -48,6 +48,11 @@ engine/native/engine/build/
 *.dll
 *.lib
 
+# Local coding-agent working files (kept local, not published)
+AGENTS.md
+opencode.json
+.opencode/
+
 # OS and editor files
 .DS_Store
 Thumbs.db

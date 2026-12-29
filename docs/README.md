@@ -1,13 +1,12 @@
 # Documentation Index
 
-FactoryBoy is a proposed Factory Maintenance Registry for Indian SMB factories. These documents define a two-week paid pilot hypothesis; they do not describe a running pilot product. A local synthetic-data engine vertical slice is implemented and verified locally (see the [Local verification record](../README.md#local-verification-record-2026-12-29)). Start with the root [README](../README.md) and [AGENTS.md](../AGENTS.md).
+FactoryBoy is a proposed Factory Maintenance Registry for Indian SMB factories. These documents define a two-week paid pilot hypothesis; they do not describe a running pilot product. A local synthetic-data engine vertical slice is implemented and verified locally (see the [Local verification record](../README.md#local-verification-record-2026-12-29)). Start with the root [README](../README.md).
 
 ## Index
 
 | Document | Purpose | Status |
 | --- | --- | --- |
 | [README.md](../README.md) | Product summary, ICP, status, commercial hypothesis, repo map, local run commands, verification record, conventions, and glossary. | Docs plus local synthetic-data engine vertical slice implemented and verified locally; no pilot product; target not achieved |
-| [AGENTS.md](../AGENTS.md) | Read order, source-of-truth precedence, guardrails, conventions, and verification. | Working agreement |
 | [mvp-scope.md](mvp-scope.md) | Pilot problem, personas, journey, Must/Should/Won’t, ticket state machine and roles, evidence rules, PM minimum, metrics, acceptance scenarios, gates, and open questions. | Proposed pilot scope |
 | [architecture.md](architecture.md) | Proposed context, ownership matrix, Rust/C++ engine service and vertical slice, IDs/idempotency, outbox, escalation, isolation, security, deployment, backup, config, and verification register. | Proposed for pilot; engine vertical slice implemented and verified locally (unvalidated for pilot) |
 | [pilot-offer.md](pilot-offer.md) | ICP and disqualifiers, deliverables, pricing hypothesis, MRR math, 14-day plan and gate, prerequisites, conversion terms, budget caveat, and risks. | Unvalidated commercial hypothesis |

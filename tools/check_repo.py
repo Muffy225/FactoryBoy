@@ -9,7 +9,6 @@ Exit code 0 means all checks passed; 1 means one or more failures.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import sys
@@ -18,17 +17,8 @@ from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-SKILL_FILES = (
-    ".opencode/skills/factoryboy-domain/SKILL.md",
-    ".opencode/skills/odk-form-design/SKILL.md",
-    ".opencode/skills/automation-contracts/SKILL.md",
-    ".opencode/skills/ai-triage-eval/SKILL.md",
-)
-
 REQUIRED_FILES = (
     "README.md",
-    "AGENTS.md",
-    "opencode.json",
     ".gitignore",
     ".gitattributes",
     ".editorconfig",
@@ -40,8 +30,6 @@ REQUIRED_FILES = (
     "docs/runbook.md",
     "docs/decisions/0001-stack.md",
     "docs/decisions/0002-engine-service.md",
-    ".opencode/README.md",
-    *SKILL_FILES,
     "tools/README.md",
     "tools/check_repo.py",
     "templates/pilot-onboarding.md",
@@ -51,11 +39,17 @@ REQUIRED_FILES = (
 # "target" skips Cargo/Rust build outputs (for example engine/target/).
 ENV_SCAN_SKIP_DIRS = {".git", "target"}
 
+# Local-only coding-agent files (git-ignored; not part of the published tree).
+# The checker skips them so results are the same locally and in a fresh clone.
+LOCAL_ONLY_FILES = {"AGENTS.md", "opencode.json"}
+LOCAL_ONLY_DIRS = {".opencode"}
+
 # Directories skipped by the limited secret scan (VCS, virtualenvs, caches, dependencies, Rust build outputs).
 # "target" skips Cargo/Rust build outputs (for example engine/target/).
 SECRET_SCAN_SKIP_DIRS = {
     ".git",
     "target",
+    ".opencode",
     ".venv",
     "venv",
     "node_modules",
@@ -120,85 +114,6 @@ def check_required_files(root: Path) -> CheckResult:
             failures.append(f"{rel}: file is empty")
     present = len(REQUIRED_FILES) - len(failures)
     return failures, f"{present}/{len(REQUIRED_FILES)} required files present and non-empty"
-
-
-def check_opencode_json(root: Path) -> CheckResult:
-    path = root / "opencode.json"
-    if not path.is_file():
-        return ["opencode.json: file missing"], "file missing"
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        return [f"opencode.json: cannot read ({exc.strerror or type(exc).__name__})"], "unreadable"
-    except UnicodeDecodeError:
-        return ["opencode.json: not valid UTF-8"], "invalid encoding"
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        return [
-            f"opencode.json: invalid JSON at line {exc.lineno}, column {exc.colno}: {exc.msg}"
-        ], "invalid JSON"
-    if not isinstance(data, dict):
-        return ["opencode.json: top-level value must be a JSON object"], "not a JSON object"
-    failures: list[str] = []
-    if "$schema" in data and (not isinstance(data["$schema"], str) or not data["$schema"].strip()):
-        failures.append("opencode.json: '$schema' must be a non-empty string when present")
-    return failures, "valid JSON object"
-
-
-def parse_frontmatter(text: str) -> tuple[dict[str, str], str | None]:
-    """Parse flat 'key: value' frontmatter between the first two '---' lines."""
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    if not lines or lines[0].strip() != "---":
-        return {}, "frontmatter must start on the first line with '---'"
-    closing = None
-    for index in range(1, len(lines)):
-        if lines[index].strip() == "---":
-            closing = index
-            break
-    if closing is None:
-        return {}, "frontmatter closing '---' not found"
-    fields: dict[str, str] = {}
-    for raw_line in lines[1:closing]:
-        line = raw_line.strip()
-        if not line or line.startswith("#") or ":" not in line:
-            continue
-        key, value = line.split(":", 1)
-        key = key.strip()
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-            value = value[1:-1].strip()
-        fields[key] = value
-    return fields, None
-
-
-def check_skill_frontmatter(root: Path) -> CheckResult:
-    failures: list[str] = []
-    valid = 0
-    for rel in SKILL_FILES:
-        path = root / rel
-        if not path.is_file():
-            failures.append(f"{rel}: skill file missing")
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            failures.append(f"{rel}: cannot read ({exc.strerror or type(exc).__name__})")
-            continue
-        fields, error = parse_frontmatter(text)
-        if error is not None:
-            failures.append(f"{rel}: {error}")
-            continue
-        problems = [
-            f"missing or empty '{key}'"
-            for key in ("name", "description")
-            if not fields.get(key)
-        ]
-        if problems:
-            failures.append(f"{rel}: frontmatter " + "; ".join(problems))
-        else:
-            valid += 1
-    return failures, f"{valid}/{len(SKILL_FILES)} skills have non-empty name and description"
 
 
 def _strip_inline_code(line: str) -> str:
@@ -320,7 +235,11 @@ def _exists_exact_case(root: Path, candidate: Path) -> bool:
 
 def check_markdown_links(root: Path) -> CheckResult:
     failures: list[str] = []
-    md_files = _iter_files(root, ".md", {".git"})
+    md_files = [
+        path
+        for path in _iter_files(root, ".md", {".git", *LOCAL_ONLY_DIRS})
+        if _rel_posix(root, path) not in LOCAL_ONLY_FILES
+    ]
     links_checked = 0
     for md_file in md_files:
         rel_md = _rel_posix(root, md_file)
@@ -366,6 +285,8 @@ def check_secret_patterns(root: Path) -> CheckResult:
         if path.suffix.lower() in BINARY_SUFFIXES:
             continue
         rel = _rel_posix(root, path)
+        if rel in LOCAL_ONLY_FILES:
+            continue
         try:
             data = path.read_bytes()
         except OSError as exc:
@@ -387,8 +308,6 @@ def check_secret_patterns(root: Path) -> CheckResult:
 
 CHECKS = (
     ("required files", check_required_files),
-    ("opencode.json", check_opencode_json),
-    ("skill frontmatter", check_skill_frontmatter),
     ("markdown links", check_markdown_links),
     ("env hygiene", check_env_files),
     ("accidental-secret scan", check_secret_patterns),
