@@ -1,0 +1,46 @@
+# Environment files: keep the tracked template, never real values
+.env
+.env.*
+!.env.example
+
+# Secrets and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+secrets/
+private/
+
+# Local runtime data, exports, backups, logs, and databases
+data/
+runtime/
+exports/
+backups/
+tmp/
+logs/
+*.log
+*.sqlite
+*.sqlite3
+*.db
+
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node dependencies
+node_modules/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
