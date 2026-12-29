@@ -37,6 +37,17 @@ venv/
 # Node dependencies
 node_modules/
 
+# Rust and native build outputs (commit Cargo.lock for the binary/service)
+engine/target/
+target/
+engine/native/engine/build/
+*.a
+*.o
+*.d
+*.exe
+*.dll
+*.lib
+
 # OS and editor files
 .DS_Store
 Thumbs.db

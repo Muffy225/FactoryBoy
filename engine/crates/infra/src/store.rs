@@ -1,0 +1,1179 @@
+//! PostgreSQL-backed commands, queries, ledger idempotency, and Redis cache.
+//!
+//! PostgreSQL is the sole authority for canonical state and the append-only
+//! event ledger. Redis is an ephemeral fail-open acceleration/counter layer;
+//! MongoDB is a derived projection read model.
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use factoryboy_core::{
+    evaluate_creation, evaluate_transition, DigestInput, EngineRequest, EventType, OperationKind,
+    RejectionKind, TicketStatus, TransitionEvaluation,
+};
+use serde_json::{json, Value};
+use sqlx::types::Json;
+use sqlx::{FromRow, PgConnection, PgPool};
+use uuid::Uuid;
+
+use crate::db;
+use crate::error::{is_unique_violation, map_sqlx_error, ApiError};
+use crate::models::{
+    AssetRecord, CommandResponse, CreateAssetCommand, CreateFactoryCommand, CreateTenantCommand,
+    CreateTicketCommand, CycleSnapshot, FactoryRecord, OutboxEvent, TenantRecord, TicketSnapshot,
+    TimelineResponse, TransitionCommand,
+};
+use crate::mongo_store::MongoStore;
+use crate::redis_store::RedisStore;
+use crate::timefmt::format_ts;
+
+/// Live readiness of the external dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComponentHealth {
+    /// PostgreSQL reachable.
+    pub postgres: bool,
+    /// Redis reachable.
+    pub redis: bool,
+    /// MongoDB reachable.
+    pub mongo: bool,
+}
+
+/// Shared engine persistence and adapter bundle.
+#[derive(Clone)]
+pub struct EngineStore {
+    pg: PgPool,
+    redis: RedisStore,
+    mongo: MongoStore,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct TenantRow {
+    id: Uuid,
+    name: String,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct FactoryRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    name: String,
+    timezone: String,
+    language: String,
+    currency: String,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct AssetRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    name: String,
+    description: Option<String>,
+    line: String,
+    location: String,
+    criticality: String,
+    qr_code: String,
+    created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct TicketRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    asset_id: Uuid,
+    status: String,
+    cycle_no: i32,
+    version: i32,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct CycleRow {
+    cycle_no: i32,
+    opened_at: DateTime<Utc>,
+    acknowledged_at: Option<DateTime<Utc>>,
+    resolved_at: Option<DateTime<Utc>>,
+    verified_at: Option<DateTime<Utc>>,
+    ended_at: Option<DateTime<Utc>>,
+    ended_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct LedgerRow {
+    payload_digest: String,
+    outcome: String,
+    error_code: Option<String>,
+    result: Json<Value>,
+}
+
+impl EngineStore {
+    /// Bundles connected PostgreSQL and Redis/Mongo adapters.
+    pub fn new(pg: PgPool, redis: RedisStore, mongo: MongoStore) -> Self {
+        Self { pg, redis, mongo }
+    }
+
+    /// Readiness probe for all three dependencies; each has its own 1s timeout.
+    pub async fn probe_components(&self) -> ComponentHealth {
+        let (postgres, redis, mongo) = tokio::join!(
+            db::ping(&self.pg),
+            self.redis.ping(),
+            self.mongo.ping()
+        );
+        ComponentHealth {
+            postgres,
+            redis,
+            mongo,
+        }
+    }
+
+    /// Returns true if Redis is reachable (used by readiness only).
+    pub async fn check_redis(&self) -> bool {
+        self.redis.ping().await
+    }
+
+    /// Applies the fixed-window rate limit for `scope`.
+    pub async fn check_rate_limit(&self, scope: &str) -> crate::redis_store::RateLimitDecision {
+        self.redis.check_rate_limit(scope, Utc::now()).await
+    }
+
+    /// Exposes the PostgreSQL pool for the background projection worker.
+    pub fn pg_pool(&self) -> PgPool {
+        self.pg.clone()
+    }
+
+    /// Exposes the MongoDB adapter for the background projection worker.
+    pub fn mongo_store(&self) -> MongoStore {
+        self.mongo.clone()
+    }
+
+    /// Creates a tenant and returns its API representation.
+    pub async fn create_tenant(&self, cmd: CreateTenantCommand) -> Result<TenantRecord, ApiError> {
+        let id = Uuid::new_v4();
+        let created_at = Utc::now();
+        let row = sqlx::query_as::<_, TenantRow>(
+            "INSERT INTO tenants (id, name, created_at) VALUES ($1, $2, $3) \
+             RETURNING id, name, created_at",
+        )
+        .bind(id)
+        .bind(&cmd.name)
+        .bind(created_at)
+        .fetch_one(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("create tenant", err))?;
+        Ok(TenantRecord {
+            id: row.id,
+            name: row.name,
+            created_at: format_ts(row.created_at),
+        })
+    }
+
+    /// Creates a factory under an existing tenant.
+    pub async fn create_factory(
+        &self,
+        cmd: CreateFactoryCommand,
+    ) -> Result<FactoryRecord, ApiError> {
+        let tenant_exists = sqlx::query_scalar::<_, i32>("SELECT 1 FROM tenants WHERE id = $1")
+            .bind(cmd.tenant_id)
+            .fetch_optional(&self.pg)
+            .await
+            .map_err(|err| map_sqlx_error("check tenant existence", err))?;
+        if tenant_exists.is_none() {
+            return Err(ApiError::not_found("tenant not found"));
+        }
+
+        let id = Uuid::new_v4();
+        let created_at = Utc::now();
+        let row = sqlx::query_as::<_, FactoryRow>(
+            "INSERT INTO factories (id, tenant_id, name, timezone, language, currency, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             RETURNING id, tenant_id, name, timezone, language, currency, created_at",
+        )
+        .bind(id)
+        .bind(cmd.tenant_id)
+        .bind(&cmd.name)
+        .bind(&cmd.timezone)
+        .bind(&cmd.language)
+        .bind(&cmd.currency)
+        .bind(created_at)
+        .fetch_one(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("create factory", err))?;
+        Ok(FactoryRecord {
+            id: row.id,
+            tenant_id: row.tenant_id,
+            name: row.name,
+            timezone: row.timezone,
+            language: row.language,
+            currency: row.currency,
+            created_at: format_ts(row.created_at),
+        })
+    }
+
+    /// Creates an asset with a one-to-one QR mapping within its factory.
+    pub async fn create_asset(&self, cmd: CreateAssetCommand) -> Result<AssetRecord, ApiError> {
+        let factory_exists = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM factories WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("check factory existence", err))?;
+        if factory_exists.is_none() {
+            return Err(ApiError::not_found("factory not found"));
+        }
+
+        let id = Uuid::new_v4();
+        let created_at = Utc::now();
+        let insert = sqlx::query_as::<_, AssetRow>(
+            "INSERT INTO assets \
+             (id, tenant_id, factory_id, name, description, line, location, criticality, qr_code, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             RETURNING id, tenant_id, factory_id, name, description, line, location, criticality, qr_code, created_at",
+        )
+        .bind(id)
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .bind(&cmd.name)
+        .bind(&cmd.description)
+        .bind(&cmd.line)
+        .bind(&cmd.location)
+        .bind(&cmd.criticality)
+        .bind(&cmd.qr_code)
+        .bind(created_at)
+        .fetch_one(&self.pg)
+        .await;
+
+        let row = match insert {
+            Ok(row) => row,
+            Err(err) if is_unique_violation(&err) => {
+                return Err(ApiError::qr_code_conflict(&cmd.qr_code));
+            }
+            Err(err) => return Err(map_sqlx_error("create asset", err)),
+        };
+        Ok(AssetRecord {
+            id: row.id,
+            tenant_id: row.tenant_id,
+            factory_id: row.factory_id,
+            name: row.name,
+            description: row.description,
+            line: row.line,
+            location: row.location,
+            criticality: row.criticality,
+            qr_code: row.qr_code,
+            created_at: format_ts(row.created_at),
+        })
+    }
+
+    /// Creates a ticket in `New`, cycle 1, idempotently by `event_id`.
+    pub async fn create_ticket(
+        &self,
+        cmd: CreateTicketCommand,
+    ) -> Result<CommandResponse, ApiError> {
+        let digest = creation_digest(&cmd);
+        if let Some(cached) = self
+            .redis
+            .get_event_result(&cmd.event_id, &digest)
+            .await
+        {
+            return Ok(CommandResponse {
+                http_status: 200,
+                body: cached.body,
+                replayed: true,
+            });
+        }
+
+        let mut tx = self
+            .pg
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_error("begin create ticket transaction", err))?;
+
+        // Existing events replay or conflict by event_id + digest before any
+        // asset lookup: the outcome was recorded against the asset in the
+        // original request, so a retry must be evaluated from the ledger.
+        if let Some(ledger) = fetch_ledger(&mut *tx, &cmd.event_id)
+            .await
+            .map_err(|err| map_sqlx_error("read event ledger", err))?
+        {
+            let _ = tx.rollback().await;
+            return ledger_replay(&cmd.event_id, ledger, &digest);
+        }
+
+        // New events must reference an asset in the path's tenant/factory scope.
+        let asset_exists = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM assets WHERE tenant_id = $1 AND factory_id = $2 AND id = $3",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .bind(cmd.asset_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_error("check asset scope", err))?;
+        if asset_exists.is_none() {
+            return Err(ApiError::not_found("asset not found"));
+        }
+
+        match evaluate_creation(cmd.actor_role) {
+            TransitionEvaluation::Allowed {
+                next_status,
+                next_cycle_no,
+                ..
+            } => {
+                let received_at = Utc::now();
+                let ticket_id = Uuid::new_v4();
+                let cycle_no = i32::try_from(next_cycle_no).map_err(|_| {
+                    map_sqlx_error(
+                        "creation cycle conversion",
+                        sqlx::Error::Protocol("cycle number overflow".to_string()),
+                    )
+                })?;
+                sqlx::query(
+                    "INSERT INTO tickets \
+                     (id, tenant_id, factory_id, asset_id, status, cycle_no, version, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, 1, $7, $7)",
+                )
+                .bind(ticket_id)
+                .bind(cmd.tenant_id)
+                .bind(cmd.factory_id)
+                .bind(cmd.asset_id)
+                .bind(next_status.as_str())
+                .bind(cycle_no)
+                .bind(cmd.occurred_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_sqlx_error("insert ticket", err))?;
+
+                sqlx::query(
+                    "INSERT INTO ticket_cycles \
+                     (ticket_id, cycle_no, tenant_id, factory_id, opened_at) \
+                     VALUES ($1, $2, $3, $4, $5)",
+                )
+                .bind(ticket_id)
+                .bind(cycle_no)
+                .bind(cmd.tenant_id)
+                .bind(cmd.factory_id)
+                .bind(cmd.occurred_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_sqlx_error("insert ticket cycle", err))?;
+
+                let snapshot = load_snapshot_by_id(
+                    &mut *tx,
+                    cmd.tenant_id,
+                    cmd.factory_id,
+                    ticket_id,
+                )
+                .await
+                .map_err(|err| map_sqlx_error("load created ticket snapshot", err))?
+                .ok_or_else(ApiError::internal_error)?;
+                let result_body = applied_body(&cmd.event_id, &snapshot);
+
+                let ledger_insert = insert_applied_ledger(
+                    &mut *tx,
+                    &cmd.event_id,
+                    cmd.tenant_id,
+                    cmd.factory_id,
+                    ticket_id,
+                    cycle_no,
+                    "ticket.created",
+                    &cmd.actor_id,
+                    cmd.actor_role.as_str(),
+                    cmd.occurred_at,
+                    received_at,
+                    cmd.source_submission_id.as_deref(),
+                    cmd.source_form_version.as_deref(),
+                    None,
+                    &digest,
+                    &result_body,
+                )
+                .await;
+                if let Err(err) = ledger_insert {
+                    if is_unique_violation(&err) {
+                        let _ = tx.rollback().await;
+                        return self
+                            .replay_from_pool(&cmd.event_id, &digest)
+                            .await;
+                    }
+                    return Err(map_sqlx_error("insert applied ledger", err));
+                }
+
+                let outbox = OutboxEvent {
+                    event_id: cmd.event_id.clone(),
+                    tenant_id: cmd.tenant_id.to_string(),
+                    factory_id: cmd.factory_id.to_string(),
+                    ticket_id: ticket_id.to_string(),
+                    cycle_no,
+                    event_type: "ticket.created".to_string(),
+                    actor_id: cmd.actor_id.clone(),
+                    actor_role: cmd.actor_role.as_str().to_string(),
+                    occurred_at: format_ts(cmd.occurred_at),
+                    recorded_at: format_ts(received_at),
+                    reason: None,
+                    source_submission_id: cmd.source_submission_id.clone(),
+                    source_form_version: cmd.source_form_version.clone(),
+                    schema_version: 1,
+                };
+                insert_outbox(&mut *tx, &outbox, received_at)
+                    .await
+                    .map_err(|err| map_sqlx_error("insert projection outbox", err))?;
+
+                tx.commit()
+                    .await
+                    .map_err(|err| map_sqlx_error("commit create ticket", err))?;
+
+                self.redis
+                    .set_event_result(&cmd.event_id, &digest, result_body.clone())
+                    .await;
+
+                Ok(CommandResponse {
+                    http_status: 201,
+                    body: result_body,
+                    replayed: false,
+                })
+            }
+            TransitionEvaluation::Rejected(rejection) => {
+                if rejection.kind == RejectionKind::RoleNotAllowed {
+                    let details = json!({
+                        "event_id": cmd.event_id,
+                        "event_type": "ticket.created",
+                        "actor_role": cmd.actor_role.as_str()
+                    });
+                    Err(ApiError::new(
+                        403,
+                        "role_not_allowed",
+                        "actor_role is not allowed to create tickets",
+                        details,
+                    ))
+                } else {
+                    Err(ApiError::invalid_request(
+                        "actor_role cannot create a ticket",
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Applies a lifecycle transition or records an idempotent rejection.
+    pub async fn transition_ticket(
+        &self,
+        cmd: TransitionCommand,
+    ) -> Result<CommandResponse, ApiError> {
+        let digest = transition_digest(&cmd);
+        if let Some(cached) = self
+            .redis
+            .get_event_result(&cmd.event_id, &digest)
+            .await
+        {
+            return Ok(CommandResponse {
+                http_status: 200,
+                body: cached.body,
+                replayed: true,
+            });
+        }
+
+        let mut tx = self
+            .pg
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_error("begin transition transaction", err))?;
+
+        let ticket = sqlx::query_as::<_, TicketRow>(
+            "SELECT id, tenant_id, factory_id, asset_id, status, cycle_no, version, created_at, updated_at \
+             FROM tickets \
+             WHERE tenant_id = $1 AND factory_id = $2 AND id = $3 FOR UPDATE",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .bind(cmd.ticket_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_error("lock ticket", err))?;
+        let Some(ticket) = ticket else {
+            return Err(ApiError::not_found("ticket not found"));
+        };
+
+        if let Some(ledger) = fetch_ledger(&mut *tx, &cmd.event_id)
+            .await
+            .map_err(|err| map_sqlx_error("read event ledger", err))?
+        {
+            return ledger_replay(&cmd.event_id, ledger, &digest);
+        }
+
+        let current_status =
+            parse_status(&ticket.status).ok_or_else(ApiError::internal_error)?;
+        let current_cycle_no =
+            u32::try_from(ticket.cycle_no).map_err(|_| ApiError::internal_error())?;
+        let request = EngineRequest {
+            current_status,
+            current_cycle_no,
+            expected_status: cmd.expected_status,
+            expected_cycle_no: cmd.expected_cycle_no,
+            event_type: cmd.event_type,
+            actor_role: cmd.actor_role,
+            reopen_reason: cmd.reason,
+        };
+
+        let evaluation = evaluate_transition(&request);
+        match evaluation {
+            TransitionEvaluation::Rejected(rejection) => {
+                if rejection.kind == RejectionKind::InvalidInput {
+                    return Err(ApiError::invalid_request("invalid transition input"));
+                }
+                let (status, code, message) = match rejection.kind {
+                    RejectionKind::StaleState => (
+                        409,
+                        "stale_ticket_state",
+                        "ticket state does not match expected_status/expected_cycle_no",
+                    ),
+                    RejectionKind::InvalidTransition => (
+                        422,
+                        "invalid_transition",
+                        "event is not allowed from the current ticket state",
+                    ),
+                    RejectionKind::RoleNotAllowed => (
+                        403,
+                        "role_not_allowed",
+                        "actor_role is not allowed to perform this event",
+                    ),
+                    RejectionKind::InvalidInput => unreachable!("handled above"),
+                };
+                let details = rejection_details(
+                    &cmd,
+                    current_status,
+                    current_cycle_no,
+                );
+                let body = ApiError::new(status, code, message, details).to_json();
+                let received_at = Utc::now();
+                let ledger_insert = insert_rejected_ledger(
+                    &mut *tx,
+                    &cmd,
+                    ticket.cycle_no,
+                    code,
+                    &digest,
+                    &body,
+                    received_at,
+                )
+                .await;
+                if let Err(err) = ledger_insert {
+                    if is_unique_violation(&err) {
+                        let _ = tx.rollback().await;
+                        return self.replay_from_pool(&cmd.event_id, &digest).await;
+                    }
+                    return Err(map_sqlx_error("insert rejected ledger", err));
+                }
+                tx.commit()
+                    .await
+                    .map_err(|err| map_sqlx_error("commit rejected transition", err))?;
+                Ok(CommandResponse {
+                    http_status: status,
+                    body,
+                    replayed: false,
+                })
+            }
+            TransitionEvaluation::Allowed {
+                next_status,
+                next_cycle_no,
+                normalized_reason,
+                ..
+            } => {
+                let next_cycle_i32 =
+                    i32::try_from(next_cycle_no).map_err(|_| ApiError::internal_error())?;
+                let cycle_reason = match cmd.event_type {
+                    EventType::StillDown | EventType::Reopened => {
+                        let Some(reason) = normalized_reason else {
+                            tracing::error!("engine allowed cycle-ending event without reason");
+                            return Err(ApiError::internal_error());
+                        };
+                        Some(reason)
+                    }
+                    _ => None,
+                };
+                let reason_str = cycle_reason.map(|reason| reason.as_str());
+                let received_at = Utc::now();
+
+                sqlx::query(
+                    "UPDATE tickets \
+                     SET status = $1, cycle_no = $2, version = version + 1, updated_at = $3 \
+                     WHERE id = $4 AND tenant_id = $5 AND factory_id = $6",
+                )
+                .bind(next_status.as_str())
+                .bind(next_cycle_i32)
+                .bind(cmd.occurred_at)
+                .bind(ticket.id)
+                .bind(cmd.tenant_id)
+                .bind(cmd.factory_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| map_sqlx_error("update ticket", err))?;
+
+                let current_cycle = ticket.cycle_no;
+                match cmd.event_type {
+                    EventType::Acknowledged => {
+                        update_cycle_field(
+                            &mut *tx,
+                            ticket.id,
+                            current_cycle,
+                            "acknowledged_at",
+                            cmd.occurred_at,
+                        )
+                        .await?;
+                    }
+                    EventType::Resolved => {
+                        update_cycle_field(
+                            &mut *tx,
+                            ticket.id,
+                            current_cycle,
+                            "resolved_at",
+                            cmd.occurred_at,
+                        )
+                        .await?;
+                    }
+                    EventType::Verified => {
+                        update_cycle_field(
+                            &mut *tx,
+                            ticket.id,
+                            current_cycle,
+                            "verified_at",
+                            cmd.occurred_at,
+                        )
+                        .await?;
+                    }
+                    EventType::StillDown | EventType::Reopened => {
+                        let result = sqlx::query(
+                            "UPDATE ticket_cycles SET ended_at = $1, ended_reason = $2 \
+                             WHERE ticket_id = $3 AND cycle_no = $4",
+                        )
+                        .bind(cmd.occurred_at)
+                        .bind(reason_str)
+                        .bind(ticket.id)
+                        .bind(current_cycle)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|err| map_sqlx_error("end ticket cycle", err))?;
+                        if result.rows_affected() != 1 {
+                            tracing::error!("current ticket cycle row missing during transition");
+                            return Err(ApiError::internal_error());
+                        }
+                        sqlx::query(
+                            "INSERT INTO ticket_cycles \
+                             (ticket_id, cycle_no, tenant_id, factory_id, opened_at) \
+                             VALUES ($1, $2, $3, $4, $5)",
+                        )
+                        .bind(ticket.id)
+                        .bind(next_cycle_i32)
+                        .bind(cmd.tenant_id)
+                        .bind(cmd.factory_id)
+                        .bind(cmd.occurred_at)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|err| map_sqlx_error("open next ticket cycle", err))?;
+                    }
+                    EventType::Created => {
+                        tracing::error!("ticket.created cannot be applied as a transition");
+                        return Err(ApiError::internal_error());
+                    }
+                }
+
+                let snapshot = load_snapshot_by_id(
+                    &mut *tx,
+                    cmd.tenant_id,
+                    cmd.factory_id,
+                    ticket.id,
+                )
+                .await
+                .map_err(|err| map_sqlx_error("load transitioned ticket snapshot", err))?
+                .ok_or_else(ApiError::internal_error)?;
+                let result_body = applied_body(&cmd.event_id, &snapshot);
+
+                let ledger_insert = insert_applied_ledger(
+                    &mut *tx,
+                    &cmd.event_id,
+                    cmd.tenant_id,
+                    cmd.factory_id,
+                    ticket.id,
+                    next_cycle_i32,
+                    cmd.event_type.as_str(),
+                    &cmd.actor_id,
+                    cmd.actor_role.as_str(),
+                    cmd.occurred_at,
+                    received_at,
+                    cmd.source_submission_id.as_deref(),
+                    cmd.source_form_version.as_deref(),
+                    reason_str,
+                    &digest,
+                    &result_body,
+                )
+                .await;
+                if let Err(err) = ledger_insert {
+                    if is_unique_violation(&err) {
+                        let _ = tx.rollback().await;
+                        return self.replay_from_pool(&cmd.event_id, &digest).await;
+                    }
+                    return Err(map_sqlx_error("insert applied transition ledger", err));
+                }
+
+                let outbox = OutboxEvent {
+                    event_id: cmd.event_id.clone(),
+                    tenant_id: cmd.tenant_id.to_string(),
+                    factory_id: cmd.factory_id.to_string(),
+                    ticket_id: ticket.id.to_string(),
+                    cycle_no: next_cycle_i32,
+                    event_type: cmd.event_type.as_str().to_string(),
+                    actor_id: cmd.actor_id.clone(),
+                    actor_role: cmd.actor_role.as_str().to_string(),
+                    occurred_at: format_ts(cmd.occurred_at),
+                    recorded_at: format_ts(received_at),
+                    reason: reason_str.map(str::to_string),
+                    source_submission_id: cmd.source_submission_id.clone(),
+                    source_form_version: cmd.source_form_version.clone(),
+                    schema_version: 1,
+                };
+                insert_outbox(&mut *tx, &outbox, received_at)
+                    .await
+                    .map_err(|err| map_sqlx_error("insert transition outbox", err))?;
+
+                tx.commit()
+                    .await
+                    .map_err(|err| map_sqlx_error("commit allowed transition", err))?;
+
+                self.redis
+                    .set_event_result(&cmd.event_id, &digest, result_body.clone())
+                    .await;
+
+                Ok(CommandResponse {
+                    http_status: 200,
+                    body: result_body,
+                    replayed: false,
+                })
+            }
+        }
+    }
+
+    /// Reads the canonical ticket state and cycle history from PostgreSQL.
+    pub async fn get_ticket(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+        ticket_id: Uuid,
+    ) -> Result<TicketSnapshot, ApiError> {
+        let mut conn = self
+            .pg
+            .acquire()
+            .await
+            .map_err(|err| map_sqlx_error("acquire connection for get ticket", err))?;
+        load_snapshot(&mut conn, tenant_id, factory_id, ticket_id)
+            .await
+            .map_err(|err| map_sqlx_error("get ticket", err))?
+            .ok_or_else(|| ApiError::not_found("ticket not found"))
+    }
+
+    /// Reads the derived timeline from MongoDB after confirming the ticket
+    /// exists in PostgreSQL.
+    pub async fn get_timeline(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+        ticket_id: Uuid,
+    ) -> Result<TimelineResponse, ApiError> {
+        let exists = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM tickets WHERE tenant_id = $1 AND factory_id = $2 AND id = $3",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .bind(ticket_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("check ticket before timeline", err))?;
+        if exists.is_none() {
+            return Err(ApiError::not_found("ticket not found"));
+        }
+
+        let events = match tokio::time::timeout(
+            Duration::from_secs(5),
+            self.mongo.get_timeline(tenant_id, factory_id, ticket_id),
+        )
+        .await
+        {
+            Ok(Ok(events)) => events,
+            Ok(Err(err)) => {
+                tracing::error!(error = %err, "mongo timeline query failed");
+                return Err(ApiError::dependency_unavailable("mongo"));
+            }
+            Err(_) => {
+                tracing::error!("mongo timeline query timed out");
+                return Err(ApiError::dependency_unavailable("mongo"));
+            }
+        };
+        Ok(TimelineResponse {
+            ticket_id: ticket_id.to_string(),
+            derived: true,
+            events,
+        })
+    }
+
+    async fn replay_from_pool(
+        &self,
+        event_id: &str,
+        digest: &str,
+    ) -> Result<CommandResponse, ApiError> {
+        let ledger = sqlx::query_as::<_, LedgerRow>(
+            "SELECT payload_digest, outcome, error_code, result \
+             FROM event_ledger WHERE event_id = $1",
+        )
+        .bind(event_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("read event ledger after conflict", err))?
+        .ok_or_else(ApiError::internal_error)?;
+        ledger_replay(event_id, ledger, digest)
+    }
+}
+
+fn creation_digest(cmd: &CreateTicketCommand) -> String {
+    DigestInput {
+        operation: OperationKind::CreateTicket,
+        tenant_id: cmd.tenant_id.to_string(),
+        factory_id: cmd.factory_id.to_string(),
+        ticket_id: None,
+        asset_id: Some(cmd.asset_id.to_string()),
+        event_type: EventType::Created,
+        actor_id: cmd.actor_id.clone(),
+        actor_role: cmd.actor_role,
+        occurred_at: cmd.occurred_at,
+        expected_status: None,
+        expected_cycle_no: None,
+        reason: None,
+        source_submission_id: cmd.source_submission_id.clone(),
+        source_form_version: cmd.source_form_version.clone(),
+    }
+    .digest_hex()
+}
+
+fn transition_digest(cmd: &TransitionCommand) -> String {
+    DigestInput {
+        operation: OperationKind::TransitionTicket,
+        tenant_id: cmd.tenant_id.to_string(),
+        factory_id: cmd.factory_id.to_string(),
+        ticket_id: Some(cmd.ticket_id.to_string()),
+        asset_id: None,
+        event_type: cmd.event_type,
+        actor_id: cmd.actor_id.clone(),
+        actor_role: cmd.actor_role,
+        occurred_at: cmd.occurred_at,
+        expected_status: Some(cmd.expected_status),
+        expected_cycle_no: Some(cmd.expected_cycle_no),
+        reason: cmd.reason,
+        source_submission_id: cmd.source_submission_id.clone(),
+        source_form_version: cmd.source_form_version.clone(),
+    }
+    .digest_hex()
+}
+
+fn applied_body(event_id: &str, snapshot: &TicketSnapshot) -> Value {
+    json!({
+        "event_id": event_id,
+        "outcome": "applied",
+        "ticket": snapshot
+    })
+}
+
+fn rejection_details(
+    cmd: &TransitionCommand,
+    current_status: TicketStatus,
+    current_cycle_no: u32,
+) -> Value {
+    json!({
+        "event_id": cmd.event_id,
+        "event_type": cmd.event_type.as_str(),
+        "actor_role": cmd.actor_role.as_str(),
+        "current_status": current_status.as_str(),
+        "current_cycle_no": current_cycle_no,
+        "expected_status": cmd.expected_status.as_str(),
+        "expected_cycle_no": cmd.expected_cycle_no
+    })
+}
+
+fn parse_status(value: &str) -> Option<TicketStatus> {
+    match value {
+        "New" => Some(TicketStatus::New),
+        "Acknowledged" => Some(TicketStatus::Acknowledged),
+        "Resolved" => Some(TicketStatus::Resolved),
+        "Verified" => Some(TicketStatus::Verified),
+        "Reopened" => Some(TicketStatus::Reopened),
+        _ => None,
+    }
+}
+
+fn rejected_status(error_code: Option<&str>) -> u16 {
+    match error_code {
+        Some("stale_ticket_state") => 409,
+        Some("invalid_transition") => 422,
+        Some("role_not_allowed") => 403,
+        _ => 500,
+    }
+}
+
+fn ledger_replay(
+    event_id: &str,
+    ledger: LedgerRow,
+    expected_digest: &str,
+) -> Result<CommandResponse, ApiError> {
+    if ledger.payload_digest != expected_digest {
+        return Err(ApiError::event_id_conflict(event_id));
+    }
+    match ledger.outcome.as_str() {
+        "applied" => Ok(CommandResponse {
+            http_status: 200,
+            body: ledger.result.0,
+            replayed: true,
+        }),
+        "rejected" => {
+            let status = rejected_status(ledger.error_code.as_deref());
+            if status == 500 {
+                tracing::error!("rejected ledger row has unknown error_code");
+                return Err(ApiError::internal_error());
+            }
+            Ok(CommandResponse {
+                http_status: status,
+                body: ledger.result.0,
+                replayed: true,
+            })
+        }
+        _ => {
+            tracing::error!("ledger row has unknown outcome");
+            Err(ApiError::internal_error())
+        }
+    }
+}
+
+async fn fetch_ledger(
+    conn: &mut PgConnection,
+    event_id: &str,
+) -> Result<Option<LedgerRow>, sqlx::Error> {
+    sqlx::query_as::<_, LedgerRow>(
+        "SELECT payload_digest, outcome, error_code, result \
+         FROM event_ledger WHERE event_id = $1",
+    )
+    .bind(event_id)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_applied_ledger(
+    conn: &mut PgConnection,
+    event_id: &str,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    ticket_id: Uuid,
+    cycle_no: i32,
+    event_type: &str,
+    actor_id: &str,
+    actor_role: &str,
+    occurred_at: DateTime<Utc>,
+    received_at: DateTime<Utc>,
+    source_submission_id: Option<&str>,
+    source_form_version: Option<&str>,
+    reason: Option<&str>,
+    digest: &str,
+    result_body: &Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO event_ledger \
+         (event_id, tenant_id, factory_id, ticket_id, cycle_no, event_type, actor_id, actor_role, \
+          occurred_at, received_at, source_submission_id, source_form_version, reason, \
+          schema_version, payload_digest, outcome, error_code, result) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, $14, 'applied', NULL, $15)",
+    )
+    .bind(event_id)
+    .bind(tenant_id)
+    .bind(factory_id)
+    .bind(ticket_id)
+    .bind(cycle_no)
+    .bind(event_type)
+    .bind(actor_id)
+    .bind(actor_role)
+    .bind(occurred_at)
+    .bind(received_at)
+    .bind(source_submission_id)
+    .bind(source_form_version)
+    .bind(reason)
+    .bind(digest)
+    .bind(Json(result_body))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn insert_rejected_ledger(
+    conn: &mut PgConnection,
+    cmd: &TransitionCommand,
+    cycle_no: i32,
+    error_code: &str,
+    digest: &str,
+    error_body: &Value,
+    received_at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO event_ledger \
+         (event_id, tenant_id, factory_id, ticket_id, cycle_no, event_type, actor_id, actor_role, \
+          occurred_at, received_at, source_submission_id, source_form_version, reason, \
+          schema_version, payload_digest, outcome, error_code, result) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 1, $14, 'rejected', $15, $16)",
+    )
+    .bind(&cmd.event_id)
+    .bind(cmd.tenant_id)
+    .bind(cmd.factory_id)
+    .bind(cmd.ticket_id)
+    .bind(cycle_no)
+    .bind(cmd.event_type.as_str())
+    .bind(&cmd.actor_id)
+    .bind(cmd.actor_role.as_str())
+    .bind(cmd.occurred_at)
+    .bind(received_at)
+    .bind(cmd.source_submission_id.as_deref())
+    .bind(cmd.source_form_version.as_deref())
+    .bind(cmd.reason.map(|reason| reason.as_str()))
+    .bind(digest)
+    .bind(error_code)
+    .bind(Json(error_body))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn insert_outbox(
+    conn: &mut PgConnection,
+    outbox: &OutboxEvent,
+    created_at: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO projection_outbox (event_id, payload, created_at) \
+         VALUES ($1, $2, $3)",
+    )
+    .bind(&outbox.event_id)
+    .bind(Json(outbox))
+    .bind(created_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+async fn update_cycle_field(
+    conn: &mut PgConnection,
+    ticket_id: Uuid,
+    cycle_no: i32,
+    column: &str,
+    occurred_at: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    // `column` is a closed set of internal column names, never user input;
+    // each branch keeps a static SQL literal for sqlx's injection audit.
+    let query = match column {
+        "acknowledged_at" => sqlx::query(
+            "UPDATE ticket_cycles SET acknowledged_at = $1 WHERE ticket_id = $2 AND cycle_no = $3",
+        ),
+        "resolved_at" => sqlx::query(
+            "UPDATE ticket_cycles SET resolved_at = $1 WHERE ticket_id = $2 AND cycle_no = $3",
+        ),
+        "verified_at" => sqlx::query(
+            "UPDATE ticket_cycles SET verified_at = $1 WHERE ticket_id = $2 AND cycle_no = $3",
+        ),
+        _ => {
+            tracing::error!("unknown ticket cycle column requested");
+            return Err(ApiError::internal_error());
+        }
+    };
+    let result = query
+        .bind(occurred_at)
+        .bind(ticket_id)
+        .bind(cycle_no)
+        .execute(&mut *conn)
+        .await
+        .map_err(|err| map_sqlx_error("update ticket cycle timestamp", err))?;
+    if result.rows_affected() != 1 {
+        tracing::error!("current ticket cycle row missing when updating {column}");
+        return Err(ApiError::internal_error());
+    }
+    Ok(())
+}
+
+async fn load_ticket(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    ticket_id: Uuid,
+) -> Result<Option<TicketRow>, sqlx::Error> {
+    sqlx::query_as::<_, TicketRow>(
+        "SELECT id, tenant_id, factory_id, asset_id, status, cycle_no, version, created_at, updated_at \
+         FROM tickets \
+         WHERE tenant_id = $1 AND factory_id = $2 AND id = $3",
+    )
+    .bind(tenant_id)
+    .bind(factory_id)
+    .bind(ticket_id)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+async fn load_snapshot_by_id(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    ticket_id: Uuid,
+) -> Result<Option<TicketSnapshot>, sqlx::Error> {
+    let Some(ticket) = load_ticket(&mut *conn, tenant_id, factory_id, ticket_id).await? else {
+        return Ok(None);
+    };
+    let cycles = sqlx::query_as::<_, CycleRow>(
+        "SELECT cycle_no, opened_at, acknowledged_at, resolved_at, verified_at, ended_at, ended_reason \
+         FROM ticket_cycles \
+         WHERE ticket_id = $1 AND tenant_id = $2 AND factory_id = $3 \
+         ORDER BY cycle_no ASC",
+    )
+    .bind(ticket.id)
+    .bind(tenant_id)
+    .bind(factory_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(Some(ticket_snapshot(ticket, cycles)))
+}
+
+async fn load_snapshot(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    ticket_id: Uuid,
+) -> Result<Option<TicketSnapshot>, sqlx::Error> {
+    load_snapshot_by_id(&mut *conn, tenant_id, factory_id, ticket_id).await
+}
+
+fn ticket_snapshot(ticket: TicketRow, cycles: Vec<CycleRow>) -> TicketSnapshot {
+    TicketSnapshot {
+        id: ticket.id.to_string(),
+        tenant_id: ticket.tenant_id.to_string(),
+        factory_id: ticket.factory_id.to_string(),
+        asset_id: ticket.asset_id.to_string(),
+        status: ticket.status,
+        cycle_no: ticket.cycle_no,
+        version: ticket.version,
+        created_at: format_ts(ticket.created_at),
+        updated_at: format_ts(ticket.updated_at),
+        cycles: cycles
+            .into_iter()
+            .map(|cycle| CycleSnapshot {
+                cycle_no: cycle.cycle_no,
+                opened_at: format_ts(cycle.opened_at),
+                acknowledged_at: cycle.acknowledged_at.map(format_ts),
+                resolved_at: cycle.resolved_at.map(format_ts),
+                verified_at: cycle.verified_at.map(format_ts),
+                ended_at: cycle.ended_at.map(format_ts),
+                ended_reason: cycle.ended_reason,
+            })
+            .collect(),
+    }
+}

@@ -1,0 +1,3004 @@
+#!/usr/bin/env python3
+"""Stdlib-only end-to-end checks for the FactoryBoy engine vertical slice.
+
+Run from the repository root against the local Compose stack:
+    python engine/tests/e2e.py
+
+Override the base URL with FB_BASE_URL (default http://127.0.0.1:8080).
+The script uses only synthetic, uniquely generated IDs and values.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+BASE_URL = os.environ.get("FB_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
+RATE_LIMIT = int(os.environ.get("FB_RATE_LIMIT_PER_MINUTE", "120"))
+BODY_TIMEOUT = 20.0
+OMIT = object()
+
+
+class HttpResponse:
+    def __init__(self, status: int, headers: dict, raw: bytes) -> None:
+        self.status = status
+        self.headers = headers
+        self.raw = raw
+        try:
+            self.json = json.loads(raw.decode("utf-8")) if raw else None
+        except Exception:
+            self.json = None
+
+    def header(self, name: str):
+        return self.headers.get(name.lower())
+
+    def text(self) -> str:
+        return self.raw.decode("utf-8", errors="replace")
+
+
+class Checks:
+    def __init__(self) -> None:
+        self.passed = 0
+
+    def ok(self, condition: bool, message: str) -> None:
+        if not condition:
+            raise AssertionError(message)
+        self.passed += 1
+
+    def eq(self, actual, expected, message: str) -> None:
+        if actual != expected:
+            raise AssertionError(f"{message}: expected {expected!r}, got {actual!r}")
+        self.passed += 1
+
+
+CHECKS = Checks()
+
+
+def section(title: str) -> None:
+    print(f"[section] {title}", flush=True)
+
+
+def http(
+    method: str,
+    path: str,
+    payload=None,
+    raw_body=None,
+    headers=None,
+    timeout: float = BODY_TIMEOUT,
+) -> HttpResponse:
+    hdrs = dict(headers or {})
+    if raw_body is not None:
+        data = raw_body.encode("utf-8") if isinstance(raw_body, str) else raw_body
+        hdrs.setdefault("Content-Type", "application/json")
+    elif payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    else:
+        data = None
+    req = urllib.request.Request(BASE_URL + path, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            headers_out = {key.lower(): value for key, value in resp.headers.items()}
+            return HttpResponse(resp.status, headers_out, resp.read())
+    except urllib.error.HTTPError as exc:
+        headers_out = {key.lower(): value for key, value in exc.headers.items()}
+        return HttpResponse(exc.code, headers_out, exc.read())
+
+
+def compose(*args: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["docker", "compose", *args],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def psql(sql: str) -> str:
+    proc = compose(
+        "exec",
+        "-T",
+        "postgres",
+        "psql",
+        "-U",
+        "factoryboy",
+        "-d",
+        "factoryboy",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-t",
+        "-A",
+        "-c",
+        sql,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"psql failed ({proc.returncode}): {proc.stderr.strip()}\nSQL: {sql}")
+    return proc.stdout.strip()
+
+
+def psql_expect_error(sql: str) -> subprocess.CompletedProcess:
+    return compose(
+        "exec",
+        "-T",
+        "postgres",
+        "psql",
+        "-U",
+        "factoryboy",
+        "-d",
+        "factoryboy",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-t",
+        "-A",
+        "-c",
+        sql,
+    )
+
+
+def mongo_json(js_body: str):
+    script = f"print(JSON.stringify((() => {{ {js_body} }})()))"
+    proc = compose(
+        "exec",
+        "-T",
+        "mongo",
+        "mongosh",
+        "--quiet",
+        "factoryboy",
+        "--eval",
+        script,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"mongosh failed ({proc.returncode}): {proc.stderr.strip()}\nJS: {script}"
+        )
+    for line in reversed(proc.stdout.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            return json.loads(stripped)
+    raise RuntimeError(f"mongosh produced no JSON output: {proc.stdout!r}")
+
+
+def assert_error(resp: HttpResponse, status: int, code: str, label: str) -> dict:
+    CHECKS.eq(resp.status, status, f"{label}: HTTP status")
+    body = resp.json
+    CHECKS.ok(isinstance(body, dict), f"{label}: body must be a JSON object")
+    err = body.get("error")
+    CHECKS.ok(isinstance(err, dict), f"{label}: body must use the error envelope")
+    CHECKS.eq(err.get("code"), code, f"{label}: error code")
+    CHECKS.ok(
+        isinstance(err.get("message"), str) and bool(err["message"]),
+        f"{label}: error message must be a non-empty string",
+    )
+    CHECKS.ok(isinstance(err.get("details"), dict), f"{label}: details must be an object")
+    CHECKS.ok("replayed" not in body, f"{label}: error body must not contain replayed")
+    return body
+
+
+def assert_applied(
+    resp: HttpResponse, status: int, event_id: str, replayed: bool, label: str
+) -> dict:
+    CHECKS.eq(resp.status, status, f"{label}: HTTP status")
+    body = resp.json
+    CHECKS.ok(isinstance(body, dict), f"{label}: body must be a JSON object")
+    CHECKS.eq(body.get("event_id"), event_id, f"{label}: event_id")
+    CHECKS.eq(body.get("outcome"), "applied", f"{label}: outcome")
+    CHECKS.eq(body.get("replayed"), replayed, f"{label}: replayed flag")
+    header = resp.header("idempotent-replay")
+    if replayed:
+        CHECKS.eq(header, "true", f"{label}: Idempotent-Replay header")
+    else:
+        CHECKS.ok(header is None, f"{label}: no Idempotent-Replay header on first apply")
+    snapshot = body.get("ticket")
+    CHECKS.ok(isinstance(snapshot, dict), f"{label}: ticket snapshot present")
+    return body
+
+
+def wait_ready(predicate, timeout: float = 30.0, interval: float = 0.5) -> dict:
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        resp = http("GET", "/readyz", timeout=5.0)
+        last = resp
+        if resp.status == 200 and isinstance(resp.json, dict) and predicate(resp.json):
+            return resp.json
+        time.sleep(interval)
+    raise AssertionError(
+        f"/readyz condition not met within {timeout}s; last status={last.status if last else None} "
+        f"body={last.json if last else None}"
+    )
+
+
+def wait_timeline(
+    tenant_id: str,
+    factory_id: str,
+    ticket_id: str,
+    expected_events: list,
+    timeout: float = 30.0,
+    interval: float = 0.4,
+) -> dict:
+    deadline = time.time() + timeout
+    path = f"/v1/tenants/{tenant_id}/factories/{factory_id}/tickets/{ticket_id}/timeline"
+    last = None
+    while time.time() < deadline:
+        resp = http("GET", path, timeout=10.0)
+        last = resp
+        if resp.status == 200 and isinstance(resp.json, dict):
+            events = resp.json.get("events")
+            if isinstance(events, list):
+                if len(events) == len(expected_events):
+                    return resp.json
+                if len(events) > len(expected_events):
+                    raise AssertionError(
+                        f"timeline for {ticket_id} has {len(events)} events, "
+                        f"expected at most {len(expected_events)}"
+                    )
+        elif resp.status not in (503,):
+            raise AssertionError(
+                f"unexpected timeline status {resp.status}: {resp.text()[:300]}"
+            )
+        time.sleep(interval)
+    raise AssertionError(
+        f"timeline for {ticket_id} did not reach {len(expected_events)} events; "
+        f"last status={last.status if last else None} body={last.json if last else None}"
+    )
+
+
+def wait_pending_zero(prefix: str, timeout: float = 30.0) -> None:
+    deadline = time.time() + timeout
+    sql = (
+        "SELECT count(*) FROM projection_outbox "
+        f"WHERE event_id LIKE '{prefix}-%' AND processed_at IS NULL"
+    )
+    last = None
+    while time.time() < deadline:
+        last = psql(sql)
+        if last == "0":
+            return
+        time.sleep(0.4)
+    raise AssertionError(
+        f"projection outbox still has pending rows for {prefix}: {last}"
+    )
+
+
+def utc_stamp(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+BASE_TIME = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=2)
+
+
+def ts(offset_seconds: int) -> str:
+    return utc_stamp(BASE_TIME + timedelta(seconds=offset_seconds))
+
+
+def tenant_payload(name: str) -> dict:
+    return {"name": name}
+
+
+def factory_payload(name: str, currency=OMIT, **overrides) -> dict:
+    payload = {
+        "name": name,
+        "timezone": "Asia/Kolkata",
+        "language": "en",
+    }
+    if currency is not OMIT:
+        payload["currency"] = currency
+    payload.update(overrides)
+    return payload
+
+
+def asset_payload(name: str, qr_code: str, description=OMIT, **overrides) -> dict:
+    payload = {
+        "name": name,
+        "line": "Press Line 1",
+        "location": "Bay 2",
+        "criticality": "high",
+        "qr_code": qr_code,
+    }
+    if description is not OMIT:
+        payload["description"] = description
+    payload.update(overrides)
+    return payload
+
+
+def ticket_payload(
+    event_id: str,
+    asset_id: str,
+    actor_role: str,
+    occurred_at: str,
+    actor_id: str,
+    **extra,
+) -> dict:
+    payload = {
+        "event_id": event_id,
+        "asset_id": asset_id,
+        "actor_id": actor_id,
+        "actor_role": actor_role,
+        "occurred_at": occurred_at,
+    }
+    payload.update(extra)
+    return payload
+
+
+def trans_payload(
+    event_id: str,
+    event_type: str,
+    actor_role: str,
+    expected_status: str,
+    expected_cycle_no: int,
+    occurred_at: str,
+    actor_id: str,
+    reason=OMIT,
+    **extra,
+) -> dict:
+    payload = {
+        "event_id": event_id,
+        "event_type": event_type,
+        "actor_id": actor_id,
+        "actor_role": actor_role,
+        "occurred_at": occurred_at,
+        "expected_status": expected_status,
+        "expected_cycle_no": expected_cycle_no,
+    }
+    if reason is not OMIT:
+        payload["reason"] = reason
+    payload.update(extra)
+    return payload
+
+
+def ticket_path(tenant_id: str, factory_id: str, ticket_id: str) -> str:
+    return f"/v1/tenants/{tenant_id}/factories/{factory_id}/tickets/{ticket_id}"
+
+
+def timeline_path(tenant_id: str, factory_id: str, ticket_id: str) -> str:
+    return f"{ticket_path(tenant_id, factory_id, ticket_id)}/timeline"
+
+
+def post_transition(
+    tenant_id: str, factory_id: str, ticket_id: str, payload: dict, timeout: float = BODY_TIMEOUT
+) -> HttpResponse:
+    return http(
+        "POST",
+        f"{ticket_path(tenant_id, factory_id, ticket_id)}/transitions",
+        payload,
+        timeout=timeout,
+    )
+
+
+def run_suite() -> None:
+    rid = f"{int(time.time())}-{uuid.uuid4().hex[:8]}"
+    prefix = f"e2e-{rid}"
+    print(f"Run ID: {rid} (base {BASE_URL})")
+
+    # ------------------------------------------------------------------ 1
+    section("1. Health and readiness")
+    resp = http("GET", "/healthz")
+    CHECKS.eq(resp.status, 200, "GET /healthz status")
+    CHECKS.eq(
+        resp.json,
+        {"status": "ok", "service": "factoryboy-engine", "engine_abi_version": 1},
+        "/healthz body",
+    )
+    resp = http("GET", "/readyz")
+    CHECKS.eq(resp.status, 200, "GET /readyz status")
+    CHECKS.eq(resp.json.get("status"), "ok", "/readyz status field")
+    CHECKS.eq(resp.json.get("engine_abi_version"), 1, "/readyz engine_abi_version")
+    CHECKS.eq(
+        resp.json.get("components"),
+        {"engine": "ok", "postgres": "ok", "redis": "ok", "mongo": "ok"},
+        "/readyz components",
+    )
+
+    # ------------------------------------------------------------------ 2
+    section("2. Create tenant, factory, asset; conflicts and validation")
+    resp = http("POST", "/v1/tenants", tenant_payload(f"  Tenant A {rid}  "))
+    CHECKS.eq(resp.status, 201, "create tenant A status")
+    tenant_a_body = resp.json
+    CHECKS.eq(tenant_a_body.get("name"), f"Tenant A {rid}", "tenant name trimmed")
+    CHECKS.ok(tenant_a_body.get("created_at", "").endswith("Z"), "tenant created_at UTC Z")
+    tenant_a = tenant_a_body["id"]
+    uuid.UUID(tenant_a)
+
+    assert_error(http("POST", "/v1/tenants", {}), 400, "invalid_request", "tenant missing name")
+    assert_error(
+        http("POST", "/v1/tenants", tenant_payload("   ")),
+        400,
+        "invalid_request",
+        "tenant blank name",
+    )
+    assert_error(
+        http("POST", "/v1/tenants", {"name": "x", "extra": True}),
+        400,
+        "invalid_request",
+        "tenant unknown field",
+    )
+    assert_error(
+        http("POST", "/v1/tenants", raw_body='{"name":'),
+        400,
+        "invalid_request",
+        "tenant malformed JSON",
+    )
+    assert_error(
+        http("POST", "/v1/tenants", {"name": 123}),
+        400,
+        "invalid_request",
+        "tenant wrong type",
+    )
+    assert_error(
+        http("POST", "/v1/tenants", tenant_payload("x" * 201)),
+        400,
+        "invalid_request",
+        "tenant overlong name",
+    )
+
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_a}/factories",
+        factory_payload(
+            f"  Factory A {rid}  ",
+            currency=" inr ",
+            timezone="  Asia/Kolkata  ",
+            language="  en  ",
+        ),
+    )
+    CHECKS.eq(resp.status, 201, "create factory A status")
+    factory_a_body = resp.json
+    factory_a = factory_a_body["id"]
+    CHECKS.eq(factory_a_body.get("tenant_id"), tenant_a, "factory tenant_id")
+    CHECKS.eq(factory_a_body.get("name"), f"Factory A {rid}", "factory name trimmed")
+    CHECKS.eq(factory_a_body.get("timezone"), "Asia/Kolkata", "factory timezone trimmed")
+    CHECKS.eq(factory_a_body.get("language"), "en", "factory language trimmed")
+    CHECKS.eq(factory_a_body.get("currency"), "INR", "factory currency normalized")
+    CHECKS.ok(factory_a_body.get("created_at", "").endswith("Z"), "factory created_at Z")
+
+    for bad_currency, label in (
+        ("IN", "currency too short"),
+        ("RUPEE", "currency too long"),
+        ("12A", "currency non-alpha"),
+    ):
+        assert_error(
+            http(
+                "POST",
+                f"/v1/tenants/{tenant_a}/factories",
+                factory_payload(f"Bad {rid}", currency=bad_currency),
+            ),
+            400,
+            "invalid_request",
+            label,
+        )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories",
+            {"name": "No TZ", "language": "en"},
+        ),
+        400,
+        "invalid_request",
+        "factory missing timezone",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories",
+            factory_payload("x", bogus=1),
+        ),
+        400,
+        "invalid_request",
+        "factory unknown field",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{uuid.uuid4()}/factories",
+            factory_payload("Missing tenant"),
+        ),
+        404,
+        "not_found",
+        "factory missing tenant",
+    )
+    assert_error(
+        http("POST", "/v1/tenants/not-a-uuid/factories", factory_payload("Bad UUID")),
+        400,
+        "invalid_request",
+        "factory malformed tenant UUID",
+    )
+
+    resp = http("POST", "/v1/tenants", tenant_payload(f"Tenant B {rid}"))
+    CHECKS.eq(resp.status, 201, "create tenant B status")
+    tenant_b = resp.json["id"]
+    resp = http("POST", f"/v1/tenants/{tenant_b}/factories", factory_payload(f"Factory B {rid}"))
+    CHECKS.eq(resp.status, 201, "create factory B default currency status")
+    factory_b_body = resp.json
+    factory_b = factory_b_body["id"]
+    CHECKS.eq(factory_b_body.get("currency"), "INR", "factory default currency INR")
+
+    qr_a = f"QR-A-{rid}"
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_a}/factories/{factory_a}/assets",
+        asset_payload(
+            f"  Asset A {rid}  ",
+            f"  {qr_a}  ",
+            description=f"  Main press {rid}  ",
+        ),
+    )
+    CHECKS.eq(resp.status, 201, "create asset A status")
+    asset_a_body = resp.json
+    asset_a = asset_a_body["id"]
+    CHECKS.eq(asset_a_body.get("tenant_id"), tenant_a, "asset tenant_id")
+    CHECKS.eq(asset_a_body.get("factory_id"), factory_a, "asset factory_id")
+    CHECKS.eq(asset_a_body.get("name"), f"Asset A {rid}", "asset name trimmed")
+    CHECKS.eq(asset_a_body.get("description"), f"Main press {rid}", "asset description trimmed")
+    CHECKS.eq(asset_a_body.get("line"), "Press Line 1", "asset line")
+    CHECKS.eq(asset_a_body.get("location"), "Bay 2", "asset location")
+    CHECKS.eq(asset_a_body.get("criticality"), "high", "asset criticality")
+    CHECKS.eq(asset_a_body.get("qr_code"), qr_a, "asset qr_code trimmed")
+    CHECKS.ok(asset_a_body.get("created_at", "").endswith("Z"), "asset created_at Z")
+
+    dup_body = assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/assets",
+            asset_payload(f"Duplicate QR asset {rid}", qr_a),
+        ),
+        409,
+        "qr_code_conflict",
+        "duplicate QR in factory",
+    )
+    CHECKS.eq(dup_body["error"]["details"].get("qr_code"), qr_a, "duplicate QR detail")
+
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_a}/factories/{factory_a}/assets",
+        asset_payload(f"Asset A2 {rid}", f"QR-A2-{rid}", description="   "),
+    )
+    CHECKS.eq(resp.status, 201, "create asset A2 status")
+    CHECKS.eq(resp.json.get("description"), None, "blank asset description normalized null")
+
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_b}/assets",
+            asset_payload("Cross factory", f"QR-X-{rid}"),
+        ),
+        404,
+        "not_found",
+        "asset under wrong factory scope",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{uuid.uuid4()}/factories/{uuid.uuid4()}/assets",
+            asset_payload("Missing scope", f"QR-M-{rid}"),
+        ),
+        404,
+        "not_found",
+        "asset missing tenant/factory",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/assets",
+            asset_payload("   ", f"QR-E-{rid}"),
+        ),
+        400,
+        "invalid_request",
+        "asset blank name",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/assets",
+            asset_payload("Long desc", f"QR-D-{rid}", description="d" * 501),
+        ),
+        400,
+        "invalid_request",
+        "asset description too long",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/assets",
+            {"name": "No QR", "line": "L", "location": "Loc", "criticality": "low"},
+        ),
+        400,
+        "invalid_request",
+        "asset missing qr_code",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/assets",
+            asset_payload("Extra", f"QR-U-{rid}", bogus=1),
+        ),
+        400,
+        "invalid_request",
+        "asset unknown field",
+    )
+    assert_error(
+        http(
+            "POST",
+            "/v1/tenants/not-a-uuid/factories/also-bad/assets",
+            asset_payload("Bad UUID", f"QR-B-{rid}"),
+        ),
+        400,
+        "invalid_request",
+        "asset malformed tenant UUID path",
+    )
+
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_b}/factories/{factory_b}/assets",
+        asset_payload(f"Asset B {rid}", f"QR-B-{rid}"),
+    )
+    CHECKS.eq(resp.status, 201, "create asset B status")
+    asset_b = resp.json["id"]
+
+    # Ticket creation payload validation (no valid ticket created yet)
+    valid_ticket_base = ticket_payload(
+        f"{prefix}-invalid-base", asset_a, "operator_reporter", ts(0), "op-1"
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+            {**valid_ticket_base, "actor_role": "admin"},
+        ),
+        400,
+        "invalid_request",
+        "ticket unknown actor_role",
+    )
+    missing_event = dict(valid_ticket_base)
+    missing_event.pop("event_id")
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+            missing_event,
+        ),
+        400,
+        "invalid_request",
+        "ticket missing event_id",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+            {**valid_ticket_base, "bogus": 1},
+        ),
+        400,
+        "invalid_request",
+        "ticket unknown field",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+            {**valid_ticket_base, "event_id": "bad id!"},
+        ),
+        400,
+        "invalid_request",
+        "ticket bad event_id characters",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+            {**valid_ticket_base, "occurred_at": "2026-12-29T10:00:00"},
+        ),
+        400,
+        "invalid_request",
+        "ticket occurred_at without offset",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+            {**valid_ticket_base, "asset_id": "not-a-uuid"},
+        ),
+        400,
+        "invalid_request",
+        "ticket malformed asset_id",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/not-a-uuid/factories/{uuid.uuid4()}/tickets",
+            valid_ticket_base,
+        ),
+        400,
+        "invalid_request",
+        "ticket malformed path UUID",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+            ticket_payload(
+                f"{prefix}-invalid-asset", str(uuid.uuid4()), "operator_reporter", ts(0), "op-1"
+            ),
+        ),
+        404,
+        "not_found",
+        "ticket creation missing asset",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+            ticket_payload(
+                f"{prefix}-invalid-scope", asset_b, "operator_reporter", ts(0), "op-1"
+            ),
+        ),
+        404,
+        "not_found",
+        "ticket creation asset out of scope",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM tickets WHERE asset_id = '{asset_a}'"),
+        "0",
+        "no ticket rows created by invalid ticket requests",
+    )
+    CHECKS.eq(
+        psql(
+            f"SELECT count(*) FROM event_ledger WHERE event_id LIKE '{prefix}-invalid-%'"
+        ),
+        "0",
+        "invalid ticket creation requests are not ledgered",
+    )
+    CHECKS.eq(
+        psql(
+            f"SELECT count(*) FROM projection_outbox WHERE event_id LIKE '{prefix}-invalid-%'"
+        ),
+        "0",
+        "invalid ticket creation requests are not outboxed",
+    )
+
+    # ------------------------------------------------------------------ 3
+    section("3. Ticket creation, idempotent replay, and conflict")
+    t1_create_event = f"{prefix}-t1-create"
+    t1_create_payload = ticket_payload(
+        t1_create_event,
+        asset_a,
+        "operator_reporter",
+        ts(0),
+        "op-1",
+        source_submission_id=f"odk-sub-{rid}",
+        source_form_version="form-v1",
+    )
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+        t1_create_payload,
+    )
+    body = assert_applied(resp, 201, t1_create_event, False, "create ticket T1")
+    t1 = body["ticket"]["id"]
+    uuid.UUID(t1)
+    expected_t1_snapshot = {
+        "id": t1,
+        "tenant_id": tenant_a,
+        "factory_id": factory_a,
+        "asset_id": asset_a,
+        "status": "New",
+        "cycle_no": 1,
+        "version": 1,
+        "created_at": ts(0),
+        "updated_at": ts(0),
+        "cycles": [
+            {
+                "cycle_no": 1,
+                "opened_at": ts(0),
+                "acknowledged_at": None,
+                "resolved_at": None,
+                "verified_at": None,
+                "ended_at": None,
+                "ended_reason": None,
+            }
+        ],
+    }
+    CHECKS.eq(body["ticket"], expected_t1_snapshot, "T1 creation snapshot")
+
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+        t1_create_payload,
+    )
+    replay = assert_applied(resp, 200, t1_create_event, True, "replay ticket creation T1")
+    CHECKS.eq(replay["ticket"], expected_t1_snapshot, "T1 creation replay snapshot same")
+
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+            {**t1_create_payload, "occurred_at": ts(5)},
+        ),
+        409,
+        "event_id_conflict",
+        "reuse creation event_id with different payload",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{t1_create_event}'"),
+        "1",
+        "T1 creation ledger row count",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT outcome || '|' || coalesce(error_code, 'null') FROM event_ledger "
+            f"WHERE event_id = '{t1_create_event}'"
+        ),
+        "applied|null",
+        "T1 creation ledger outcome",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM tickets WHERE asset_id = '{asset_a}'"),
+        "1",
+        "T1 creation ticket row count",
+    )
+
+    # Existing creation event_id is replayed/conflicted from the ledger before
+    # any asset-scope lookup, even when the submitted asset is missing/out of scope.
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+            {**t1_create_payload, "asset_id": str(uuid.uuid4())},
+        ),
+        409,
+        "event_id_conflict",
+        "existing creation event_id conflicts before asset lookup",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_b}/tickets",
+            t1_create_payload,
+        ),
+        409,
+        "event_id_conflict",
+        "existing creation event_id conflicts across factory scope before asset lookup",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{t1_create_event}'"),
+        "1",
+        "pre-asset creation conflict adds no ledger row",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM projection_outbox WHERE event_id = '{t1_create_event}'"),
+        "1",
+        "pre-asset creation conflict adds no outbox row",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM tickets WHERE asset_id = '{asset_a}'"),
+        "1",
+        "pre-asset creation conflict adds no ticket row",
+    )
+
+    creation_role_event = f"{prefix}-create-role-reject"
+    before_tickets = psql(f"SELECT count(*) FROM tickets WHERE asset_id = '{asset_a}'")
+    body = assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+            ticket_payload(
+                creation_role_event, asset_a, "owner_manager", ts(1), "owner-1"
+            ),
+        ),
+        403,
+        "role_not_allowed",
+        "creation by non-operator role",
+    )
+    CHECKS.eq(body["error"]["details"].get("actor_role"), "owner_manager", "creation role detail")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{creation_role_event}'"),
+        "0",
+        "role-rejected creation not ledgered",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM projection_outbox WHERE event_id = '{creation_role_event}'"),
+        "0",
+        "role-rejected creation not outboxed",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM tickets WHERE asset_id = '{asset_a}'"),
+        before_tickets,
+        "role-rejected creation creates no ticket",
+    )
+
+    # ------------------------------------------------------------------ 4
+    section("4. Happy path Ack/Resolve/Verify and replay of old Ack")
+    t1_ack_event = f"{prefix}-t1-ack"
+    t1_ack_payload = trans_payload(
+        t1_ack_event,
+        "ticket.acknowledged",
+        "supervisor_technician",
+        "New",
+        1,
+        ts(10),
+        "sup-1",
+    )
+    resp = post_transition(tenant_a, factory_a, t1, t1_ack_payload)
+    ack_body = assert_applied(resp, 200, t1_ack_event, False, "T1 ack")
+    ack_ticket = ack_body["ticket"]
+    CHECKS.eq(ack_ticket["status"], "Acknowledged", "T1 ack status")
+    CHECKS.eq(ack_ticket["version"], 2, "T1 ack version")
+    CHECKS.eq(ack_ticket["cycle_no"], 1, "T1 ack cycle_no")
+    CHECKS.eq(ack_ticket["updated_at"], ts(10), "T1 ack updated_at")
+    CHECKS.eq(ack_ticket["cycles"][0]["acknowledged_at"], ts(10), "T1 ack timestamp")
+    CHECKS.eq(ack_ticket["cycles"][0]["resolved_at"], None, "T1 ack no resolved_at")
+
+    resp = post_transition(
+        tenant_a,
+        factory_a,
+        t1,
+        trans_payload(
+            f"{prefix}-t1-resolve",
+            "ticket.resolved",
+            "supervisor_technician",
+            "Acknowledged",
+            1,
+            ts(20),
+            "sup-1",
+        ),
+    )
+    resolved_body = assert_applied(resp, 200, f"{prefix}-t1-resolve", False, "T1 resolve")
+    CHECKS.eq(resolved_body["ticket"]["status"], "Resolved", "T1 resolve status")
+    CHECKS.eq(resolved_body["ticket"]["version"], 3, "T1 resolve version")
+    CHECKS.eq(
+        resolved_body["ticket"]["cycles"][0]["resolved_at"], ts(20), "T1 resolve timestamp"
+    )
+    CHECKS.eq(
+        resolved_body["ticket"]["cycles"][0]["verified_at"], None, "T1 resolve no verified_at"
+    )
+
+    resp = post_transition(
+        tenant_a,
+        factory_a,
+        t1,
+        trans_payload(
+            f"{prefix}-t1-verify",
+            "ticket.verified",
+            "operator_reporter",
+            "Resolved",
+            1,
+            ts(30),
+            "op-1",
+        ),
+    )
+    verified_body = assert_applied(resp, 200, f"{prefix}-t1-verify", False, "T1 verify")
+    verified_ticket = verified_body["ticket"]
+    CHECKS.eq(verified_ticket["status"], "Verified", "T1 verify status")
+    CHECKS.eq(verified_ticket["version"], 4, "T1 verify version")
+    CHECKS.eq(verified_ticket["updated_at"], ts(30), "T1 verify updated_at")
+    CHECKS.eq(verified_ticket["cycles"][0]["verified_at"], ts(30), "T1 verify timestamp")
+    CHECKS.eq(verified_ticket["cycles"][0]["ended_at"], None, "T1 verify no ended_at")
+    CHECKS.eq(verified_ticket["cycles"][0]["ended_reason"], None, "T1 verify no ended_reason")
+
+    resp = http("GET", ticket_path(tenant_a, factory_a, t1))
+    CHECKS.eq(resp.status, 200, "GET T1 verified status")
+    CHECKS.eq(resp.json, verified_ticket, "GET T1 matches verified snapshot")
+
+    resp = post_transition(tenant_a, factory_a, t1, t1_ack_payload)
+    replay_ack = assert_applied(resp, 200, t1_ack_event, True, "replay old T1 ack")
+    CHECKS.eq(replay_ack["ticket"], ack_ticket, "old ack replay returns original Acknowledged snapshot")
+    CHECKS.eq(replay_ack["ticket"]["status"], "Acknowledged", "old ack replay status")
+    resp = http("GET", ticket_path(tenant_a, factory_a, t1))
+    CHECKS.eq(resp.status, 200, "GET T1 after old ack replay")
+    CHECKS.eq(resp.json, verified_ticket, "canonical T1 remains Verified after old ack replay")
+
+    # ------------------------------------------------------------------ 5
+    section("5. Full lifecycle, rejections, ledger replay, and cycles")
+    t2_create_event = f"{prefix}-t2-create"
+    t2_ack1 = f"{prefix}-t2-ack1"
+    t2_resolve1 = f"{prefix}-t2-resolve1"
+    t2_stilldown = f"{prefix}-t2-stilldown"
+    t2_ack2 = f"{prefix}-t2-ack2"
+    t2_resolve2 = f"{prefix}-t2-resolve2"
+    t2_reopen_fv = f"{prefix}-t2-reopen-fv"
+    t2_ack3 = f"{prefix}-t2-ack3"
+    t2_resolve3 = f"{prefix}-t2-resolve3"
+    t2_verify = f"{prefix}-t2-verify"
+    t2_reopen_rec = f"{prefix}-t2-reopen-rec"
+    t2_rej_resolve = f"{prefix}-t2-reject-resolve"
+    t2_rej_role_owner = f"{prefix}-t2-role-owner-stilldown"
+    t2_rej_role_sup = f"{prefix}-t2-role-sup-verify"
+    t2_rej_stale_status = f"{prefix}-t2-stale-status"
+    t2_rej_stale_cycle = f"{prefix}-t2-stale-cycle"
+
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+        ticket_payload(t2_create_event, asset_a, "operator_reporter", ts(100), "op-1"),
+    )
+    body = assert_applied(resp, 201, t2_create_event, False, "create ticket T2")
+    t2 = body["ticket"]["id"]
+    CHECKS.eq(body["ticket"]["status"], "New", "T2 creation status")
+    CHECKS.eq(body["ticket"]["cycle_no"], 1, "T2 creation cycle_no")
+    CHECKS.eq(body["ticket"]["version"], 1, "T2 creation version")
+    CHECKS.eq(body["ticket"]["created_at"], ts(100), "T2 creation created_at")
+    CHECKS.eq(len(body["ticket"]["cycles"]), 1, "T2 creation cycles")
+
+    def expect_transition_validation_error(event_id, mutate, label):
+        payload = trans_payload(
+            event_id,
+            "ticket.acknowledged",
+            "supervisor_technician",
+            "New",
+            1,
+            ts(105),
+            "sup-1",
+        )
+        mutate(payload)
+        resp = post_transition(tenant_a, factory_a, t2, payload)
+        assert_error(resp, 400, "invalid_request", label)
+        CHECKS.ok(
+            resp.header("idempotent-replay") is None,
+            f"{label}: no Idempotent-Replay header",
+        )
+
+    expect_transition_validation_error(
+        f"{prefix}-val-closed",
+        lambda p: p.update({"expected_status": "Closed"}),
+        "transition expected_status Closed",
+    )
+    expect_transition_validation_error(
+        f"{prefix}-val-created",
+        lambda p: p.update({"event_type": "ticket.created"}),
+        "transition event_type ticket.created",
+    )
+    expect_transition_validation_error(
+        f"{prefix}-val-role",
+        lambda p: p.update({"actor_role": "admin"}),
+        "transition unknown actor_role",
+    )
+    expect_transition_validation_error(
+        f"{prefix}-val-cycle0",
+        lambda p: p.update({"expected_cycle_no": 0}),
+        "transition expected_cycle_no zero",
+    )
+    expect_transition_validation_error(
+        f"{prefix}-val-cyclebig",
+        lambda p: p.update({"expected_cycle_no": 2147483648}),
+        "transition expected_cycle_no above i32 max",
+    )
+    expect_transition_validation_error(
+        f"{prefix}-val-reopen-noreason",
+        lambda p: p.update({"event_type": "ticket.reopened"}),
+        "transition reopened without reason",
+    )
+    expect_transition_validation_error(
+        f"{prefix}-val-reopen-badreason",
+        lambda p: p.update({"event_type": "ticket.reopened", "reason": "other"}),
+        "transition reopened with unknown reason",
+    )
+    expect_transition_validation_error(
+        f"{prefix}-val-stilldown-reason",
+        lambda p: p.update({"event_type": "ticket.still_down", "reason": "still_down"}),
+        "transition still_down with reason",
+    )
+    expect_transition_validation_error(
+        f"{prefix}-val-unknown",
+        lambda p: p.update({"bogus": 1}),
+        "transition unknown field",
+    )
+    expect_transition_validation_error(
+        f"{prefix}-val-time",
+        lambda p: p.update({"occurred_at": "not-a-timestamp"}),
+        "transition malformed occurred_at",
+    )
+    expect_transition_validation_error(
+        f"{prefix}-val-missing-event",
+        lambda p: p.pop("event_id", None),
+        "transition missing event_id",
+    )
+    expect_transition_validation_error(
+        f"{prefix}-val-empty-actor",
+        lambda p: p.update({"actor_id": "   "}),
+        "transition blank actor_id",
+    )
+    expect_transition_validation_error(
+        f"{prefix}-val-bad-event",
+        lambda p: p.update({"event_id": "bad id!"}),
+        "transition invalid event_id characters",
+    )
+    assert_error(
+        http(
+            "POST",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets/not-a-uuid/transitions",
+            trans_payload(
+                f"{prefix}-val-path",
+                "ticket.acknowledged",
+                "supervisor_technician",
+                "New",
+                1,
+                ts(105),
+                "sup-1",
+            ),
+        ),
+        400,
+        "invalid_request",
+        "transition malformed ticket UUID path",
+    )
+    assert_error(
+        post_transition(
+            tenant_a,
+            factory_a,
+            str(uuid.uuid4()),
+            trans_payload(
+                f"{prefix}-val-missing-ticket",
+                "ticket.acknowledged",
+                "supervisor_technician",
+                "New",
+                1,
+                ts(105),
+                "sup-1",
+            ),
+        ),
+        404,
+        "not_found",
+        "transition missing ticket",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id LIKE '{prefix}-val-%'"),
+        "0",
+        "transition validation failures and missing ticket not ledgered",
+    )
+
+    def apply_t2(
+        event_id,
+        event_type,
+        role,
+        actor,
+        expected_status,
+        expected_cycle,
+        occurred_at,
+        reason=OMIT,
+        label="",
+    ):
+        payload = trans_payload(
+            event_id,
+            event_type,
+            role,
+            expected_status,
+            expected_cycle,
+            occurred_at,
+            actor,
+            reason=reason,
+        )
+        resp = post_transition(tenant_a, factory_a, t2, payload)
+        applied = assert_applied(resp, 200, event_id, False, label or event_id)
+        return applied["ticket"], payload
+
+    snap, _ = apply_t2(
+        t2_ack1,
+        "ticket.acknowledged",
+        "supervisor_technician",
+        "sup-1",
+        "New",
+        1,
+        ts(110),
+        label="T2 ack1",
+    )
+    CHECKS.eq(snap["status"], "Acknowledged", "T2 ack1 status")
+    CHECKS.eq(snap["cycle_no"], 1, "T2 ack1 cycle_no")
+    CHECKS.eq(snap["version"], 2, "T2 ack1 version")
+    CHECKS.eq(snap["updated_at"], ts(110), "T2 ack1 updated_at")
+    CHECKS.eq(snap["cycles"][0]["acknowledged_at"], ts(110), "T2 ack1 timestamp")
+    CHECKS.eq(snap["cycles"][0]["resolved_at"], None, "T2 ack1 no resolved_at")
+
+    snap, _ = apply_t2(
+        t2_resolve1,
+        "ticket.resolved",
+        "supervisor_technician",
+        "sup-1",
+        "Acknowledged",
+        1,
+        ts(120),
+        label="T2 resolve1",
+    )
+    CHECKS.eq(snap["status"], "Resolved", "T2 resolve1 status")
+    CHECKS.eq(snap["cycle_no"], 1, "T2 resolve1 cycle_no")
+    CHECKS.eq(snap["version"], 3, "T2 resolve1 version")
+    CHECKS.eq(snap["updated_at"], ts(120), "T2 resolve1 updated_at")
+    CHECKS.eq(snap["cycles"][0]["resolved_at"], ts(120), "T2 resolve1 timestamp")
+
+    snap, still_payload = apply_t2(
+        t2_stilldown,
+        "ticket.still_down",
+        "operator_reporter",
+        "op-1",
+        "Resolved",
+        1,
+        ts(130),
+        label="T2 still_down",
+    )
+    CHECKS.eq(snap["status"], "Reopened", "T2 still_down status")
+    CHECKS.eq(snap["cycle_no"], 2, "T2 still_down cycle_no")
+    CHECKS.eq(snap["version"], 4, "T2 still_down version")
+    CHECKS.eq(snap["updated_at"], ts(130), "T2 still_down updated_at")
+    CHECKS.eq(len(snap["cycles"]), 2, "T2 still_down cycle count")
+    CHECKS.eq(
+        snap["cycles"][0],
+        {
+            "cycle_no": 1,
+            "opened_at": ts(100),
+            "acknowledged_at": ts(110),
+            "resolved_at": ts(120),
+            "verified_at": None,
+            "ended_at": ts(130),
+            "ended_reason": "still_down",
+        },
+        "T2 cycle1 after still_down",
+    )
+    CHECKS.eq(
+        snap["cycles"][1],
+        {
+            "cycle_no": 2,
+            "opened_at": ts(130),
+            "acknowledged_at": None,
+            "resolved_at": None,
+            "verified_at": None,
+            "ended_at": None,
+            "ended_reason": None,
+        },
+        "T2 cycle2 opened",
+    )
+    after_stilldown_snapshot = snap
+
+    rej_resolve_payload = trans_payload(
+        t2_rej_resolve,
+        "ticket.resolved",
+        "supervisor_technician",
+        "Reopened",
+        2,
+        ts(135),
+        "sup-1",
+    )
+    resp = post_transition(tenant_a, factory_a, t2, rej_resolve_payload)
+    first_reject_body = assert_error(
+        resp, 422, "invalid_transition", "direct Resolve from Reopened"
+    )
+    CHECKS.ok(
+        resp.header("idempotent-replay") is None,
+        "first rejected transition has no Idempotent-Replay header",
+    )
+    details = first_reject_body["error"]["details"]
+    CHECKS.eq(details.get("current_status"), "Reopened", "reject current_status detail")
+    CHECKS.eq(details.get("current_cycle_no"), 2, "reject current_cycle_no detail")
+    CHECKS.eq(details.get("expected_status"), "Reopened", "reject expected_status detail")
+    CHECKS.eq(details.get("expected_cycle_no"), 2, "reject expected_cycle_no detail")
+    CHECKS.eq(details.get("actor_role"), "supervisor_technician", "reject actor_role detail")
+    CHECKS.eq(details.get("event_type"), "ticket.resolved", "reject event_type detail")
+    CHECKS.eq(details.get("event_id"), t2_rej_resolve, "reject event_id detail")
+    CHECKS.eq(
+        psql(
+            "SELECT outcome || '|' || error_code || '|' || cycle_no || '|' || "
+            "coalesce(reason, 'null') || '|' || (result->'error'->>'code') "
+            f"FROM event_ledger WHERE event_id = '{t2_rej_resolve}'"
+        ),
+        "rejected|invalid_transition|2|null|invalid_transition",
+        "rejected transition ledger row",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM projection_outbox "
+            f"WHERE event_id = '{t2_rej_resolve}'"
+        ),
+        "0",
+        "rejected transition not outboxed",
+    )
+    resp = http("GET", ticket_path(tenant_a, factory_a, t2))
+    CHECKS.eq(resp.status, 200, "GET T2 after rejected transition")
+    CHECKS.eq(resp.json, after_stilldown_snapshot, "rejected transition does not mutate T2")
+
+    resp = post_transition(tenant_a, factory_a, t2, rej_resolve_payload)
+    replay_reject_body = assert_error(
+        resp, 422, "invalid_transition", "replay rejected transition"
+    )
+    CHECKS.eq(resp.header("idempotent-replay"), "true", "rejected replay Idempotent-Replay header")
+    CHECKS.eq(replay_reject_body, first_reject_body, "rejected replay identical error body")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{t2_rej_resolve}'"),
+        "1",
+        "rejected replay keeps ledger row count at 1",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM projection_outbox "
+            f"WHERE event_id = '{t2_rej_resolve}'"
+        ),
+        "0",
+        "rejected replay adds no outbox row",
+    )
+
+    conflict_payload = dict(rej_resolve_payload)
+    conflict_payload["actor_id"] = "sup-2"
+    conflict_payload["occurred_at"] = ts(136)
+    resp = post_transition(tenant_a, factory_a, t2, conflict_payload)
+    conflict_body = assert_error(
+        resp, 409, "event_id_conflict", "rejected event_id reused with different payload"
+    )
+    CHECKS.eq(
+        conflict_body["error"]["details"].get("event_id"),
+        t2_rej_resolve,
+        "rejected event_id conflict detail",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{t2_rej_resolve}'"),
+        "1",
+        "rejected event_id conflict does not duplicate ledger",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM projection_outbox "
+            f"WHERE event_id = '{t2_rej_resolve}'"
+        ),
+        "0",
+        "rejected event_id conflict adds no outbox row",
+    )
+
+    snap, _ = apply_t2(
+        t2_ack2,
+        "ticket.acknowledged",
+        "supervisor_technician",
+        "sup-1",
+        "Reopened",
+        2,
+        ts(140),
+        label="T2 ack2",
+    )
+    CHECKS.eq(snap["status"], "Acknowledged", "T2 ack2 status")
+    CHECKS.eq(snap["cycle_no"], 2, "T2 ack2 cycle_no")
+    CHECKS.eq(snap["version"], 5, "T2 ack2 version")
+    CHECKS.eq(snap["updated_at"], ts(140), "T2 ack2 updated_at")
+    CHECKS.eq(snap["cycles"][1]["acknowledged_at"], ts(140), "T2 ack2 timestamp")
+    CHECKS.eq(snap["cycles"][1]["resolved_at"], None, "T2 ack2 no resolved_at")
+    CHECKS.eq(snap["cycles"][1]["ended_at"], None, "T2 ack2 no ended_at")
+
+    snap, _ = apply_t2(
+        t2_resolve2,
+        "ticket.resolved",
+        "supervisor_technician",
+        "sup-1",
+        "Acknowledged",
+        2,
+        ts(150),
+        label="T2 resolve2",
+    )
+    CHECKS.eq(snap["status"], "Resolved", "T2 resolve2 status")
+    CHECKS.eq(snap["cycle_no"], 2, "T2 resolve2 cycle_no")
+    CHECKS.eq(snap["version"], 6, "T2 resolve2 version")
+    CHECKS.eq(snap["updated_at"], ts(150), "T2 resolve2 updated_at")
+    CHECKS.eq(snap["cycles"][1]["resolved_at"], ts(150), "T2 resolve2 timestamp")
+    CHECKS.eq(snap["cycles"][1]["verified_at"], None, "T2 resolve2 no verified_at")
+    CHECKS.eq(snap["cycles"][0]["ended_reason"], "still_down", "T2 cycle1 reason retained")
+
+    snap, _ = apply_t2(
+        t2_reopen_fv,
+        "ticket.reopened",
+        "owner_manager",
+        "owner-1",
+        "Resolved",
+        2,
+        ts(160),
+        reason="failed_verification",
+        label="T2 reopen failed_verification",
+    )
+    CHECKS.eq(snap["status"], "Reopened", "T2 failed_verification reopen status")
+    CHECKS.eq(snap["cycle_no"], 3, "T2 failed_verification reopen cycle_no")
+    CHECKS.eq(snap["version"], 7, "T2 failed_verification reopen version")
+    CHECKS.eq(snap["updated_at"], ts(160), "T2 failed_verification reopen updated_at")
+    CHECKS.eq(len(snap["cycles"]), 3, "T2 failed_verification reopen cycle count")
+    CHECKS.eq(snap["cycles"][1]["verified_at"], None, "T2 cycle2 never verified")
+    CHECKS.eq(snap["cycles"][1]["ended_at"], ts(160), "T2 cycle2 ended_at")
+    CHECKS.eq(
+        snap["cycles"][1]["ended_reason"],
+        "failed_verification",
+        "T2 cycle2 ended_reason",
+    )
+    CHECKS.eq(
+        snap["cycles"][2],
+        {
+            "cycle_no": 3,
+            "opened_at": ts(160),
+            "acknowledged_at": None,
+            "resolved_at": None,
+            "verified_at": None,
+            "ended_at": None,
+            "ended_reason": None,
+        },
+        "T2 cycle3 opened",
+    )
+
+    snap, _ = apply_t2(
+        t2_ack3,
+        "ticket.acknowledged",
+        "supervisor_technician",
+        "sup-1",
+        "Reopened",
+        3,
+        ts(170),
+        label="T2 ack3",
+    )
+    CHECKS.eq(snap["status"], "Acknowledged", "T2 ack3 status")
+    CHECKS.eq(snap["version"], 8, "T2 ack3 version")
+    CHECKS.eq(snap["updated_at"], ts(170), "T2 ack3 updated_at")
+    CHECKS.eq(snap["cycles"][2]["acknowledged_at"], ts(170), "T2 ack3 timestamp")
+
+    snap, _ = apply_t2(
+        t2_resolve3,
+        "ticket.resolved",
+        "supervisor_technician",
+        "sup-1",
+        "Acknowledged",
+        3,
+        ts(180),
+        label="T2 resolve3",
+    )
+    CHECKS.eq(snap["status"], "Resolved", "T2 resolve3 status")
+    CHECKS.eq(snap["version"], 9, "T2 resolve3 version")
+    CHECKS.eq(snap["updated_at"], ts(180), "T2 resolve3 updated_at")
+    CHECKS.eq(snap["cycles"][2]["resolved_at"], ts(180), "T2 resolve3 timestamp")
+    CHECKS.eq(snap["cycles"][2]["verified_at"], None, "T2 resolve3 no verified_at")
+    before_reject_snapshot = snap
+
+    owner_stilldown_payload = trans_payload(
+        t2_rej_role_owner,
+        "ticket.still_down",
+        "owner_manager",
+        "Resolved",
+        3,
+        ts(181),
+        "owner-1",
+    )
+    resp = post_transition(tenant_a, factory_a, t2, owner_stilldown_payload)
+    owner_reject_body = assert_error(resp, 403, "role_not_allowed", "owner still_down")
+    CHECKS.ok(
+        resp.header("idempotent-replay") is None,
+        "first role rejection has no Idempotent-Replay header",
+    )
+    d = owner_reject_body["error"]["details"]
+    CHECKS.eq(d.get("current_status"), "Resolved", "owner still_down current_status detail")
+    CHECKS.eq(d.get("current_cycle_no"), 3, "owner still_down current_cycle_no detail")
+    CHECKS.eq(d.get("expected_cycle_no"), 3, "owner still_down expected_cycle_no detail")
+    CHECKS.eq(d.get("actor_role"), "owner_manager", "owner still_down actor_role detail")
+    CHECKS.eq(d.get("event_type"), "ticket.still_down", "owner still_down event_type detail")
+    CHECKS.eq(d.get("event_id"), t2_rej_role_owner, "owner still_down event_id detail")
+
+    sup_verify_payload = trans_payload(
+        t2_rej_role_sup,
+        "ticket.verified",
+        "supervisor_technician",
+        "Resolved",
+        3,
+        ts(182),
+        "sup-1",
+    )
+    resp = post_transition(tenant_a, factory_a, t2, sup_verify_payload)
+    sup_reject_body = assert_error(resp, 403, "role_not_allowed", "supervisor verify")
+    CHECKS.ok(
+        resp.header("idempotent-replay") is None,
+        "first supervisor verify rejection no replay header",
+    )
+    CHECKS.eq(
+        sup_reject_body["error"]["details"].get("actor_role"),
+        "supervisor_technician",
+        "supervisor verify actor_role detail",
+    )
+    CHECKS.eq(
+        sup_reject_body["error"]["details"].get("event_type"),
+        "ticket.verified",
+        "supervisor verify event_type detail",
+    )
+
+    stale_status_payload = trans_payload(
+        t2_rej_stale_status,
+        "ticket.resolved",
+        "supervisor_technician",
+        "Acknowledged",
+        3,
+        ts(183),
+        "sup-1",
+    )
+    resp = post_transition(tenant_a, factory_a, t2, stale_status_payload)
+    stale_status_body = assert_error(
+        resp, 409, "stale_ticket_state", "stale expected_status"
+    )
+    d = stale_status_body["error"]["details"]
+    CHECKS.eq(d.get("current_status"), "Resolved", "stale status current_status detail")
+    CHECKS.eq(d.get("expected_status"), "Acknowledged", "stale status expected_status detail")
+    CHECKS.eq(d.get("current_cycle_no"), 3, "stale status current_cycle_no detail")
+    CHECKS.eq(d.get("expected_cycle_no"), 3, "stale status expected_cycle_no detail")
+
+    stale_cycle_payload = trans_payload(
+        t2_rej_stale_cycle,
+        "ticket.verified",
+        "operator_reporter",
+        "Resolved",
+        2,
+        ts(184),
+        "op-1",
+    )
+    resp = post_transition(tenant_a, factory_a, t2, stale_cycle_payload)
+    stale_cycle_body = assert_error(
+        resp, 409, "stale_ticket_state", "stale expected_cycle_no"
+    )
+    d = stale_cycle_body["error"]["details"]
+    CHECKS.eq(d.get("current_status"), "Resolved", "stale cycle current_status detail")
+    CHECKS.eq(d.get("expected_status"), "Resolved", "stale cycle expected_status detail")
+    CHECKS.eq(d.get("current_cycle_no"), 3, "stale cycle current_cycle_no detail")
+    CHECKS.eq(d.get("expected_cycle_no"), 2, "stale cycle expected_cycle_no detail")
+
+    resp = http("GET", ticket_path(tenant_a, factory_a, t2))
+    CHECKS.eq(resp.status, 200, "GET T2 after role/stale rejections")
+    CHECKS.eq(resp.json, before_reject_snapshot, "rejected role/stale transitions do not mutate T2")
+
+    resp = post_transition(tenant_a, factory_a, t2, owner_stilldown_payload)
+    owner_replay_body = assert_error(
+        resp, 403, "role_not_allowed", "replay owner still_down rejection"
+    )
+    CHECKS.eq(resp.header("idempotent-replay"), "true", "role rejection replay header")
+    CHECKS.eq(owner_replay_body, owner_reject_body, "role rejection replay identical body")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{t2_rej_role_owner}'"),
+        "1",
+        "role rejection replay keeps ledger row count at 1",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM projection_outbox "
+            f"WHERE event_id = '{t2_rej_role_owner}'"
+        ),
+        "0",
+        "role rejection replay adds no outbox row",
+    )
+
+    snap, _ = apply_t2(
+        t2_verify,
+        "ticket.verified",
+        "owner_manager",
+        "owner-1",
+        "Resolved",
+        3,
+        ts(190),
+        label="T2 verify by owner",
+    )
+    CHECKS.eq(snap["status"], "Verified", "T2 verify status")
+    CHECKS.eq(snap["cycle_no"], 3, "T2 verify cycle_no")
+    CHECKS.eq(snap["version"], 10, "T2 verify version")
+    CHECKS.eq(snap["updated_at"], ts(190), "T2 verify updated_at")
+    CHECKS.eq(snap["cycles"][2]["verified_at"], ts(190), "T2 verify timestamp")
+    CHECKS.eq(snap["cycles"][2]["ended_at"], None, "T2 verify no ended_at")
+    CHECKS.eq(snap["cycles"][2]["ended_reason"], None, "T2 verify no ended_reason")
+
+    snap, _ = apply_t2(
+        t2_reopen_rec,
+        "ticket.reopened",
+        "owner_manager",
+        "owner-1",
+        "Verified",
+        3,
+        ts(200),
+        reason="recurrence",
+        label="T2 reopen recurrence",
+    )
+    expected_t2_final = {
+        "id": t2,
+        "tenant_id": tenant_a,
+        "factory_id": factory_a,
+        "asset_id": asset_a,
+        "status": "Reopened",
+        "cycle_no": 4,
+        "version": 11,
+        "created_at": ts(100),
+        "updated_at": ts(200),
+        "cycles": [
+            {
+                "cycle_no": 1,
+                "opened_at": ts(100),
+                "acknowledged_at": ts(110),
+                "resolved_at": ts(120),
+                "verified_at": None,
+                "ended_at": ts(130),
+                "ended_reason": "still_down",
+            },
+            {
+                "cycle_no": 2,
+                "opened_at": ts(130),
+                "acknowledged_at": ts(140),
+                "resolved_at": ts(150),
+                "verified_at": None,
+                "ended_at": ts(160),
+                "ended_reason": "failed_verification",
+            },
+            {
+                "cycle_no": 3,
+                "opened_at": ts(160),
+                "acknowledged_at": ts(170),
+                "resolved_at": ts(180),
+                "verified_at": ts(190),
+                "ended_at": ts(200),
+                "ended_reason": "recurrence",
+            },
+            {
+                "cycle_no": 4,
+                "opened_at": ts(200),
+                "acknowledged_at": None,
+                "resolved_at": None,
+                "verified_at": None,
+                "ended_at": None,
+                "ended_reason": None,
+            },
+        ],
+    }
+    CHECKS.eq(snap, expected_t2_final, "T2 final snapshot after recurrence reopen")
+    t2_final_snapshot = snap
+    resp = http("GET", ticket_path(tenant_a, factory_a, t2))
+    CHECKS.eq(resp.status, 200, "GET T2 final status")
+    CHECKS.eq(resp.json, expected_t2_final, "GET T2 matches final snapshot")
+    CHECKS.eq(
+        psql(
+            "SELECT status || '|' || cycle_no || '|' || version "
+            f"FROM tickets WHERE id = '{t2}'"
+        ),
+        "Reopened|4|11",
+        "T2 ticket row final state",
+    )
+
+    # ------------------------------------------------------------------ 6
+    section("6. Tenant/factory scoping and 404 behavior")
+    for label, path in [
+        ("GET T2 wrong tenant", ticket_path(tenant_b, factory_b, t2)),
+        ("GET T2 wrong factory", ticket_path(tenant_a, factory_b, t2)),
+        ("GET T2 unknown ticket", ticket_path(tenant_a, factory_a, str(uuid.uuid4()))),
+        ("timeline T2 wrong tenant", timeline_path(tenant_b, factory_b, t2)),
+        ("timeline T2 wrong factory", timeline_path(tenant_a, factory_b, t2)),
+        ("timeline unknown ticket", timeline_path(tenant_a, factory_a, str(uuid.uuid4()))),
+    ]:
+        resp = http("GET", path)
+        assert_error(resp, 404, "not_found", label)
+
+    for label, tenant_id, factory_id, event_id in [
+        ("transition wrong tenant", tenant_b, factory_b, f"{prefix}-scope-wrong-tenant"),
+        ("transition wrong factory", tenant_a, factory_b, f"{prefix}-scope-wrong-factory"),
+    ]:
+        payload = trans_payload(
+            event_id,
+            "ticket.acknowledged",
+            "supervisor_technician",
+            "Reopened",
+            4,
+            ts(201),
+            "sup-1",
+        )
+        resp = post_transition(tenant_id, factory_id, t2, payload)
+        assert_error(resp, 404, "not_found", label)
+        CHECKS.eq(
+            psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{event_id}'"),
+            "0",
+            f"{label} not ledgered",
+        )
+        CHECKS.eq(
+            psql(f"SELECT count(*) FROM projection_outbox WHERE event_id = '{event_id}'"),
+            "0",
+            f"{label} not outboxed",
+        )
+
+    assert_error(
+        http("GET", ticket_path(tenant_a, factory_a, "not-a-uuid")),
+        400,
+        "invalid_request",
+        "GET ticket malformed UUID path",
+    )
+    assert_error(
+        http(
+            "GET",
+            f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets/not-a-uuid/timeline",
+        ),
+        400,
+        "invalid_request",
+        "GET timeline malformed ticket UUID",
+    )
+    assert_error(http("GET", "/v1/does-not-exist"), 404, "not_found", "unknown route JSON 404")
+    assert_error(http("GET", "/"), 404, "not_found", "root route JSON 404")
+    resp = http("GET", ticket_path(tenant_a, factory_a, t2))
+    CHECKS.eq(resp.status, 200, "GET T2 after scope probes")
+    CHECKS.eq(resp.json, t2_final_snapshot, "scope probes do not mutate T2")
+
+    # ------------------------------------------------------------------ 7
+    section("7. PostgreSQL invariants via psql")
+    t2_applied_events = [
+        t2_create_event,
+        t2_ack1,
+        t2_resolve1,
+        t2_stilldown,
+        t2_ack2,
+        t2_resolve2,
+        t2_reopen_fv,
+        t2_ack3,
+        t2_resolve3,
+        t2_verify,
+        t2_reopen_rec,
+    ]
+    t2_rejected_events = [
+        t2_rej_resolve,
+        t2_rej_role_owner,
+        t2_rej_role_sup,
+        t2_rej_stale_status,
+        t2_rej_stale_cycle,
+    ]
+    rejected_sql = ", ".join(f"'{event_id}'" for event_id in t2_rejected_events)
+
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id LIKE '{prefix}-t2-%'"),
+        "16",
+        "T2 ledger total rows",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM event_ledger "
+            f"WHERE event_id LIKE '{prefix}-t2-%' AND outcome = 'applied'"
+        ),
+        "11",
+        "T2 applied ledger rows",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM event_ledger "
+            f"WHERE event_id LIKE '{prefix}-t2-%' AND outcome = 'rejected'"
+        ),
+        "5",
+        "T2 rejected ledger rows",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT string_agg(error_code || '=' || cnt, ',' ORDER BY error_code) FROM "
+            "(SELECT error_code, count(*)::text AS cnt FROM event_ledger "
+            f"WHERE event_id LIKE '{prefix}-t2-%' AND outcome = 'rejected' "
+            "GROUP BY error_code) s"
+        ),
+        "invalid_transition=1,role_not_allowed=2,stale_ticket_state=2",
+        "T2 rejected error code distribution",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM event_ledger "
+            f"WHERE event_id LIKE '{prefix}-t2-%' AND outcome = 'applied' "
+            "AND error_code IS NULL AND result->>'outcome' = 'applied' "
+            "AND result ? 'ticket' AND NOT (result ? 'replayed')"
+        ),
+        "11",
+        "T2 applied ledger row invariants",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM event_ledger "
+            f"WHERE event_id LIKE '{prefix}-t2-%' AND outcome = 'rejected' "
+            "AND error_code IS NOT NULL AND result ? 'error' "
+            "AND result->'error'->>'code' = error_code AND NOT (result ? 'replayed')"
+        ),
+        "5",
+        "T2 rejected ledger row invariants",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM event_ledger "
+            f"WHERE event_id LIKE '{prefix}-t2-%' AND "
+            "((outcome = 'applied' AND error_code IS NOT NULL) OR "
+            "(outcome = 'rejected' AND error_code IS NULL))"
+        ),
+        "0",
+        "T2 ledger outcome/error_code consistency",
+    )
+    CHECKS.eq(
+        psql(
+            f"SELECT count(*) FROM event_ledger WHERE event_id LIKE '{prefix}-%' "
+            "AND result ? 'replayed'"
+        ),
+        "0",
+        "no ledger result stores replayed field",
+    )
+    CHECKS.eq(
+        psql(
+            f"SELECT count(*) FROM event_ledger WHERE event_id LIKE '{prefix}-%' "
+            "AND payload_digest !~ '^[0-9a-f]{64}$'"
+        ),
+        "0",
+        "all ledger digests are 64 lowercase hex chars",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM event_ledger "
+            f"WHERE event_id LIKE '{prefix}-t1-%' AND outcome = 'applied'"
+        ),
+        "4",
+        "T1 applied ledger rows",
+    )
+
+    def ledger_summary(event_id: str) -> str:
+        return psql(
+            "SELECT outcome || '|' || coalesce(error_code, 'null') || '|' || cycle_no "
+            "|| '|' || coalesce(reason, 'null') FROM event_ledger "
+            f"WHERE event_id = '{event_id}'"
+        )
+
+    CHECKS.eq(ledger_summary(t2_stilldown), "applied|null|2|still_down", "still_down ledger row")
+    CHECKS.eq(
+        ledger_summary(t2_reopen_fv),
+        "applied|null|3|failed_verification",
+        "failed_verification ledger row",
+    )
+    CHECKS.eq(
+        ledger_summary(t2_reopen_rec),
+        "applied|null|4|recurrence",
+        "recurrence ledger row",
+    )
+    CHECKS.eq(ledger_summary(t2_verify), "applied|null|3|null", "verify ledger row")
+    CHECKS.eq(
+        ledger_summary(t2_rej_resolve),
+        "rejected|invalid_transition|2|null",
+        "rejected resolve ledger row",
+    )
+    CHECKS.eq(
+        ledger_summary(t2_rej_role_owner),
+        "rejected|role_not_allowed|3|null",
+        "role rejection ledger row",
+    )
+    CHECKS.eq(
+        ledger_summary(t2_rej_stale_cycle),
+        "rejected|stale_ticket_state|3|null",
+        "stale rejection ledger row",
+    )
+
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM projection_outbox WHERE event_id LIKE '{prefix}-t2-%'"),
+        "11",
+        "T2 outbox rows",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM projection_outbox WHERE event_id LIKE '{prefix}-t1-%'"),
+        "4",
+        "T1 outbox rows",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM projection_outbox WHERE event_id IN ({rejected_sql})"),
+        "0",
+        "no outbox rows for rejected transitions",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM projection_outbox o JOIN event_ledger l "
+            "ON l.event_id = o.event_id "
+            f"WHERE o.event_id LIKE '{prefix}-t2-%' "
+            "AND (o.payload->>'cycle_no')::int = l.cycle_no "
+            "AND o.payload->>'event_id' = o.event_id"
+        ),
+        "11",
+        "outbox cycle_no/event_id matches ledger",
+    )
+
+    def outbox_summary(event_id: str) -> str:
+        return psql(
+            "SELECT coalesce(payload->>'cycle_no', '?') || '|' || "
+            "coalesce(payload->>'reason', 'null') || '|' || "
+            "coalesce(payload->>'event_type', '?') FROM projection_outbox "
+            f"WHERE event_id = '{event_id}'"
+        )
+
+    CHECKS.eq(outbox_summary(t2_create_event), "1|null|ticket.created", "creation outbox payload")
+    CHECKS.eq(
+        outbox_summary(t2_stilldown),
+        "2|still_down|ticket.still_down",
+        "still_down outbox payload",
+    )
+    CHECKS.eq(
+        outbox_summary(t2_reopen_rec),
+        "4|recurrence|ticket.reopened",
+        "recurrence outbox payload",
+    )
+
+    def bool_expr(column: str) -> str:
+        return f"CASE WHEN {column} IS NOT NULL THEN 't' ELSE 'f' END"
+
+    cycle_sql = (
+        "SELECT string_agg(cycle_no || '|' || coalesce(ended_reason, 'null') || '|' || "
+        + bool_expr("acknowledged_at")
+        + " || '|' || "
+        + bool_expr("resolved_at")
+        + " || '|' || "
+        + bool_expr("verified_at")
+        + " || '|' || "
+        + bool_expr("ended_at")
+        + ", ';' ORDER BY cycle_no) FROM ticket_cycles "
+        + f"WHERE ticket_id = '{t2}'"
+    )
+    CHECKS.eq(
+        psql(cycle_sql),
+        "1|still_down|t|t|f|t;2|failed_verification|t|t|f|t;"
+        "3|recurrence|t|t|t|t;4|null|f|f|f|f",
+        "T2 cycle shapes",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM ticket_cycles WHERE ticket_id = '{t2}'"),
+        "4",
+        "T2 cycle row count",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM ticket_cycles WHERE ticket_id = '{t1}'"),
+        "1",
+        "T1 cycle row count",
+    )
+    ts_expr = "to_char({col} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+    CHECKS.eq(
+        psql(
+            f"SELECT {ts_expr.format(col='verified_at')} || '|' || "
+            f"{ts_expr.format(col='ended_at')} FROM ticket_cycles "
+            f"WHERE ticket_id = '{t2}' AND cycle_no = 3"
+        ),
+        f"{ts(190)}|{ts(200)}",
+        "cycle3 verified/ended timestamps in postgres",
+    )
+    CHECKS.eq(
+        psql(
+            f"SELECT {ts_expr.format(col='ended_at')} FROM ticket_cycles "
+            f"WHERE ticket_id = '{t2}' AND cycle_no = 1"
+        ),
+        ts(130),
+        "cycle1 ended timestamp in postgres",
+    )
+    CHECKS.eq(
+        psql(
+            f"SELECT {ts_expr.format(col='opened_at')} FROM ticket_cycles "
+            f"WHERE ticket_id = '{t2}' AND cycle_no = 4"
+        ),
+        ts(200),
+        "cycle4 opened timestamp in postgres",
+    )
+    CHECKS.eq(
+        psql("SELECT count(*) FROM _sqlx_migrations WHERE success = false"),
+        "0",
+        "no failed migrations",
+    )
+    CHECKS.ok(
+        int(psql("SELECT count(*) FROM _sqlx_migrations")) >= 1,
+        "at least one migration applied",
+    )
+
+    # ------------------------------------------------------------------ 8
+    section("8. MongoDB timeline projection")
+    t1_resolve_event = f"{prefix}-t1-resolve"
+    t1_verify_event = f"{prefix}-t1-verify"
+    t1_expected_events = [
+        (t1_create_event, "ticket.created", 1, "op-1", "operator_reporter", None, ts(0)),
+        (t1_ack_event, "ticket.acknowledged", 1, "sup-1", "supervisor_technician", None, ts(10)),
+        (t1_resolve_event, "ticket.resolved", 1, "sup-1", "supervisor_technician", None, ts(20)),
+        (t1_verify_event, "ticket.verified", 1, "op-1", "operator_reporter", None, ts(30)),
+    ]
+    t2_expected_events = [
+        (t2_create_event, "ticket.created", 1, "op-1", "operator_reporter", None, ts(100)),
+        (t2_ack1, "ticket.acknowledged", 1, "sup-1", "supervisor_technician", None, ts(110)),
+        (t2_resolve1, "ticket.resolved", 1, "sup-1", "supervisor_technician", None, ts(120)),
+        (
+            t2_stilldown,
+            "ticket.still_down",
+            2,
+            "op-1",
+            "operator_reporter",
+            "still_down",
+            ts(130),
+        ),
+        (t2_ack2, "ticket.acknowledged", 2, "sup-1", "supervisor_technician", None, ts(140)),
+        (t2_resolve2, "ticket.resolved", 2, "sup-1", "supervisor_technician", None, ts(150)),
+        (
+            t2_reopen_fv,
+            "ticket.reopened",
+            3,
+            "owner-1",
+            "owner_manager",
+            "failed_verification",
+            ts(160),
+        ),
+        (t2_ack3, "ticket.acknowledged", 3, "sup-1", "supervisor_technician", None, ts(170)),
+        (t2_resolve3, "ticket.resolved", 3, "sup-1", "supervisor_technician", None, ts(180)),
+        (t2_verify, "ticket.verified", 3, "owner-1", "owner_manager", None, ts(190)),
+        (
+            t2_reopen_rec,
+            "ticket.reopened",
+            4,
+            "owner-1",
+            "owner_manager",
+            "recurrence",
+            ts(200),
+        ),
+    ]
+
+    def check_timeline(events, expected, tenant_id, factory_id, ticket_id, label):
+        CHECKS.eq(len(events), len(expected), f"{label}: event count")
+        keys = [(event.get("occurred_at"), event.get("event_id")) for event in events]
+        CHECKS.eq(keys, sorted(keys), f"{label}: sorted by occurred_at then event_id")
+        for index, (event, exp) in enumerate(zip(events, expected)):
+            event_id, event_type, cycle_no, actor_id, role, reason, occurred = exp
+            tag = f"{label}[{index}]"
+            CHECKS.eq(event.get("event_id"), event_id, f"{tag} event_id")
+            CHECKS.eq(event.get("tenant_id"), tenant_id, f"{tag} tenant_id")
+            CHECKS.eq(event.get("factory_id"), factory_id, f"{tag} factory_id")
+            CHECKS.eq(event.get("ticket_id"), ticket_id, f"{tag} ticket_id")
+            CHECKS.eq(event.get("cycle_no"), cycle_no, f"{tag} cycle_no")
+            CHECKS.eq(event.get("event_type"), event_type, f"{tag} event_type")
+            CHECKS.eq(event.get("actor_id"), actor_id, f"{tag} actor_id")
+            CHECKS.eq(event.get("actor_role"), role, f"{tag} actor_role")
+            CHECKS.eq(event.get("reason"), reason, f"{tag} reason")
+            CHECKS.eq(event.get("occurred_at"), occurred, f"{tag} occurred_at")
+            CHECKS.eq(event.get("schema_version"), 1, f"{tag} schema_version")
+            CHECKS.eq(event.get("derived"), True, f"{tag} derived")
+            recorded = event.get("recorded_at")
+            CHECKS.ok(
+                isinstance(recorded, str) and recorded.endswith("Z"),
+                f"{tag} recorded_at is RFC3339 UTC Z",
+            )
+
+    timeline_t1 = wait_timeline(tenant_a, factory_a, t1, t1_expected_events, timeout=30.0)
+    CHECKS.eq(timeline_t1.get("ticket_id"), t1, "T1 timeline ticket_id")
+    CHECKS.eq(timeline_t1.get("derived"), True, "T1 timeline derived flag")
+    t1_timeline_events = timeline_t1["events"]
+    check_timeline(
+        t1_timeline_events, t1_expected_events, tenant_a, factory_a, t1, "T1 timeline"
+    )
+    CHECKS.eq(
+        t1_timeline_events[0].get("source_submission_id"),
+        f"odk-sub-{rid}",
+        "T1 timeline create source_submission_id",
+    )
+    CHECKS.eq(
+        t1_timeline_events[0].get("source_form_version"),
+        "form-v1",
+        "T1 timeline create source_form_version",
+    )
+    for event in t1_timeline_events[1:]:
+        CHECKS.eq(event.get("source_submission_id"), None, "T1 non-create source_submission_id null")
+        CHECKS.eq(event.get("source_form_version"), None, "T1 non-create source_form_version null")
+
+    timeline_t2 = wait_timeline(tenant_a, factory_a, t2, t2_expected_events, timeout=30.0)
+    CHECKS.eq(timeline_t2.get("ticket_id"), t2, "T2 timeline ticket_id")
+    CHECKS.eq(timeline_t2.get("derived"), True, "T2 timeline derived flag")
+    t2_timeline_events = timeline_t2["events"]
+    check_timeline(
+        t2_timeline_events, t2_expected_events, tenant_a, factory_a, t2, "T2 timeline"
+    )
+    t2_timeline_ids = [event["event_id"] for event in t2_timeline_events]
+    CHECKS.eq(
+        t2_timeline_ids, [exp[0] for exp in t2_expected_events], "T2 timeline exactly once in order"
+    )
+    CHECKS.eq(
+        set(t2_timeline_ids) & set(t2_rejected_events),
+        set(),
+        "T2 timeline excludes rejected event IDs",
+    )
+    for event in t2_timeline_events:
+        CHECKS.eq(event.get("source_submission_id"), None, "T2 source_submission_id null")
+        CHECKS.eq(event.get("source_form_version"), None, "T2 source_form_version null")
+
+    # Replaying applied events must not mutate canonical state or duplicate timeline rows.
+    resp = post_transition(tenant_a, factory_a, t2, still_payload)
+    replay_still = assert_applied(resp, 200, t2_stilldown, True, "replay T2 still_down")
+    CHECKS.eq(
+        replay_still["ticket"],
+        after_stilldown_snapshot,
+        "still_down replay returns original Reopened cycle-2 snapshot",
+    )
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_a}/factories/{factory_a}/tickets",
+        t1_create_payload,
+    )
+    replay_create = assert_applied(resp, 200, t1_create_event, True, "replay T1 creation")
+    CHECKS.eq(
+        replay_create["ticket"],
+        expected_t1_snapshot,
+        "T1 creation replay returns original snapshot",
+    )
+    time.sleep(1.2)
+    resp = http("GET", timeline_path(tenant_a, factory_a, t2))
+    CHECKS.eq(resp.status, 200, "GET T2 timeline after replays")
+    CHECKS.eq(
+        [event["event_id"] for event in resp.json.get("events", [])],
+        t2_timeline_ids,
+        "replaying events adds no timeline duplicates",
+    )
+    resp = http("GET", ticket_path(tenant_a, factory_a, t2))
+    CHECKS.eq(resp.status, 200, "GET T2 after replays")
+    CHECKS.eq(resp.json, t2_final_snapshot, "T2 canonical state unchanged by replays")
+
+    wait_pending_zero(prefix, timeout=30.0)
+    CHECKS.eq(
+        psql(
+            f"SELECT count(*) FROM projection_outbox WHERE event_id LIKE '{prefix}-%'"
+        ),
+        "15",
+        "outbox contains only the 15 applied events",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM projection_outbox "
+            f"WHERE event_id LIKE '{prefix}-%' AND processed_at IS NOT NULL"
+        ),
+        "15",
+        "all 15 outbox rows processed",
+    )
+
+    mongo_t2 = mongo_json(
+        'const docs = db.ticket_events.find({ticket_id: "'
+        + t2
+        + '"}, {_id: 1, event_id: 1, derived: 1, cycle_no: 1, reason: 1, '
+        "occurred_at: 1, recorded_at: 1, schema_version: 1}).toArray(); "
+        "return {count: docs.length, docs: docs, "
+        "all_dates: docs.every(d => d.occurred_at instanceof Date && "
+        "d.recorded_at instanceof Date)};"
+    )
+    CHECKS.eq(mongo_t2.get("count"), 11, "mongo T2 document count")
+    CHECKS.eq(mongo_t2.get("all_dates"), True, "mongo T2 timestamps stored as BSON dates")
+    mongo_t2_docs = mongo_t2.get("docs", [])
+    CHECKS.eq(
+        {doc.get("_id") for doc in mongo_t2_docs},
+        set(t2_applied_events),
+        "mongo T2 _id set equals applied event IDs",
+    )
+    mongo_t2_by_id = {doc["_id"]: doc for doc in mongo_t2_docs}
+    for event_id, event_type, cycle_no, _actor, _role, reason, _occurred in t2_expected_events:
+        doc = mongo_t2_by_id[event_id]
+        CHECKS.eq(doc.get("event_id"), event_id, "mongo T2 event_id equals _id")
+        CHECKS.eq(doc.get("derived"), True, "mongo T2 derived true")
+        CHECKS.eq(doc.get("cycle_no"), cycle_no, "mongo T2 cycle_no")
+        CHECKS.eq(doc.get("reason"), reason, "mongo T2 reason")
+        CHECKS.eq(doc.get("schema_version"), 1, "mongo T2 schema_version")
+
+    mongo_t1 = mongo_json(
+        'const docs = db.ticket_events.find({ticket_id: "'
+        + t1
+        + '"}, {_id: 1, event_id: 1, derived: 1}).toArray(); '
+        "return {count: docs.length, docs: docs, "
+        "all_derived: docs.every(d => d.derived === true && d._id === d.event_id)};"
+    )
+    CHECKS.eq(mongo_t1.get("count"), 4, "mongo T1 document count")
+    CHECKS.eq(mongo_t1.get("all_derived"), True, "mongo T1 all derived with _id == event_id")
+    CHECKS.eq(
+        {doc["_id"] for doc in mongo_t1.get("docs", [])},
+        {exp[0] for exp in t1_expected_events},
+        "mongo T1 _id set equals applied event IDs",
+    )
+    mongo_rejected = mongo_json(
+        "return {count: db.ticket_events.countDocuments({_id: {$in: "
+        + json.dumps(t2_rejected_events)
+        + "}})};"
+    )
+    CHECKS.eq(mongo_rejected.get("count"), 0, "mongo contains no rejected event documents")
+
+    # ------------------------------------------------------------------ 9
+    section("9. Redis rate limiting")
+    resp = http("POST", "/v1/tenants", tenant_payload(f"Tenant Rate {rid}"))
+    CHECKS.eq(resp.status, 201, "create rate-limit tenant status")
+    tenant_rl = resp.json["id"]
+    rl_path = ticket_path(tenant_rl, str(uuid.uuid4()), str(uuid.uuid4()))
+    CHECKS.ok(RATE_LIMIT >= 1, "FB_RATE_LIMIT_PER_MINUTE must be positive")
+    limited = None
+    for _attempt in range(2):
+        sec = time.time() % 60.0
+        if sec > 35.0:
+            time.sleep(61.0 - sec)
+        non_limited = 0
+        for _ in range(RATE_LIMIT):
+            resp = http("GET", rl_path, timeout=5.0)
+            if resp.status == 429:
+                limited = resp
+                break
+            if resp.status != 404:
+                raise AssertionError(
+                    f"rate-limit probe expected 404, got {resp.status}: {resp.text()[:200]}"
+                )
+            non_limited += 1
+        if limited is None:
+            resp = http("GET", rl_path, timeout=5.0)
+            if resp.status == 429:
+                limited = resp
+            elif resp.status == 404:
+                time.sleep(max(1.0, 61.0 - (time.time() % 60.0)))
+                continue
+            else:
+                raise AssertionError(
+                    f"rate-limit probe unexpected status {resp.status}: {resp.text()[:200]}"
+                )
+        break
+    CHECKS.ok(limited is not None, "rate limit eventually returned 429")
+    limited_body = assert_error(limited, 429, "rate_limited", "rate limit exceeded")
+    retry_after = limited_body["error"]["details"].get("retry_after_seconds")
+    CHECKS.ok(
+        isinstance(retry_after, int) and 1 <= retry_after <= 60,
+        "retry_after_seconds is an integer in 1..=60",
+    )
+    CHECKS.eq(
+        limited.header("retry-after"),
+        str(retry_after),
+        "Retry-After header matches details.retry_after_seconds",
+    )
+    resp = http("GET", "/healthz")
+    CHECKS.eq(resp.status, 200, "GET /healthz bypasses rate limit")
+    resp = http("GET", "/readyz")
+    CHECKS.eq(resp.status, 200, "GET /readyz bypasses rate limit")
+    CHECKS.eq(resp.json.get("status"), "ok", "/readyz ok after rate limit")
+
+    # ------------------------------------------------------------------ 10
+    section("10. Resilience: Redis fail-open and MongoDB outage catch-up")
+    resp = http("POST", "/v1/tenants", tenant_payload(f"Tenant R {rid}"))
+    CHECKS.eq(resp.status, 201, "create tenant R status")
+    tenant_r = resp.json["id"]
+    resp = http("POST", f"/v1/tenants/{tenant_r}/factories", factory_payload(f"Factory R {rid}"))
+    CHECKS.eq(resp.status, 201, "create factory R status")
+    factory_r = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_r}/factories/{factory_r}/assets",
+        asset_payload(f"Asset R {rid}", f"QR-R-{rid}"),
+    )
+    CHECKS.eq(resp.status, 201, "create asset R status")
+    asset_r = resp.json["id"]
+
+    t3_create_event = f"{prefix}-t3-create"
+    t3_ack_event = f"{prefix}-t3-ack"
+    t3_resolve_event = f"{prefix}-t3-resolve"
+    t3_utc = BASE_TIME + timedelta(seconds=300)
+    t3_ist_input = (t3_utc + timedelta(hours=5, minutes=30)).strftime(
+        "%Y-%m-%dT%H:%M:%S+05:30"
+    )
+
+    stop = compose("stop", "redis")
+    if stop.returncode != 0:
+        raise RuntimeError(f"docker compose stop redis failed: {stop.stderr}")
+    try:
+        health = wait_ready(
+            lambda body: body.get("status") == "degraded"
+            and body.get("components", {}).get("redis") == "unavailable",
+            timeout=15.0,
+        )
+        CHECKS.eq(health.get("status"), "degraded", "readyz degraded with redis down")
+        CHECKS.eq(
+            health.get("components"),
+            {
+                "engine": "ok",
+                "postgres": "ok",
+                "redis": "unavailable",
+                "mongo": "ok",
+            },
+            "readyz components with redis down",
+        )
+        CHECKS.eq(health.get("engine_abi_version"), 1, "readyz abi version with redis down")
+
+        resp = http("GET", ticket_path(tenant_a, factory_a, t2), timeout=10.0)
+        CHECKS.eq(resp.status, 200, "GET canonical ticket while redis down")
+        CHECKS.eq(resp.json, t2_final_snapshot, "canonical ticket intact while redis down")
+
+        resp = http(
+            "POST",
+            f"/v1/tenants/{tenant_r}/factories/{factory_r}/tickets",
+            ticket_payload(
+                t3_create_event,
+                asset_r,
+                "operator_reporter",
+                t3_ist_input,
+                "op-r",
+            ),
+            timeout=10.0,
+        )
+        body = assert_applied(resp, 201, t3_create_event, False, "create T3 while redis down")
+        t3 = body["ticket"]["id"]
+        CHECKS.eq(
+            body["ticket"]["created_at"],
+            ts(300),
+            "T3 occurred_at offset normalized to UTC in created_at",
+        )
+        CHECKS.eq(body["ticket"]["updated_at"], ts(300), "T3 updated_at normalized UTC")
+        CHECKS.eq(
+            body["ticket"]["cycles"][0]["opened_at"],
+            ts(300),
+            "T3 cycle opened_at normalized UTC",
+        )
+        CHECKS.eq(body["ticket"]["status"], "New", "T3 status while redis down")
+        CHECKS.eq(body["ticket"]["version"], 1, "T3 version while redis down")
+
+        resp = post_transition(
+            tenant_r,
+            factory_r,
+            t3,
+            trans_payload(
+                t3_ack_event,
+                "ticket.acknowledged",
+                "supervisor_technician",
+                "New",
+                1,
+                ts(310),
+                "sup-r",
+            ),
+            timeout=10.0,
+        )
+        body = assert_applied(resp, 200, t3_ack_event, False, "ack T3 while redis down")
+        CHECKS.eq(body["ticket"]["status"], "Acknowledged", "T3 ack status while redis down")
+        CHECKS.eq(body["ticket"]["version"], 2, "T3 ack version while redis down")
+        CHECKS.eq(
+            body["ticket"]["cycles"][0]["acknowledged_at"],
+            ts(310),
+            "T3 ack timestamp while redis down",
+        )
+        resp = http("GET", "/healthz")
+        CHECKS.eq(resp.status, 200, "healthz unaffected by redis down")
+    finally:
+        start = compose("start", "redis")
+        if start.returncode != 0:
+            print(f"WARN: docker compose start redis failed: {start.stderr}", flush=True)
+        else:
+            try:
+                wait_ready(lambda body: body.get("status") == "ok", timeout=45.0)
+            except Exception as exc:
+                print(f"WARN: readyz not ok after redis restart: {exc}", flush=True)
+
+    health = wait_ready(lambda body: body.get("status") == "ok", timeout=20.0)
+    CHECKS.eq(health.get("status"), "ok", "readyz ok after redis restart")
+
+    t3_baseline = wait_timeline(
+        tenant_r,
+        factory_r,
+        t3,
+        [t3_create_event, t3_ack_event],
+        timeout=20.0,
+    )
+    CHECKS.eq(
+        [event["event_id"] for event in t3_baseline["events"]],
+        [t3_create_event, t3_ack_event],
+        "T3 initial timeline projected before mongo outage",
+    )
+    wait_pending_zero(f"{prefix}-t3", timeout=15.0)
+
+    stop = compose("stop", "mongo")
+    if stop.returncode != 0:
+        raise RuntimeError(f"docker compose stop mongo failed: {stop.stderr}")
+    try:
+        health = wait_ready(
+            lambda body: body.get("status") == "degraded"
+            and body.get("components", {}).get("mongo") == "unavailable",
+            timeout=15.0,
+        )
+        CHECKS.eq(health.get("status"), "degraded", "readyz degraded with mongo down")
+        CHECKS.eq(
+            health.get("components"),
+            {
+                "engine": "ok",
+                "postgres": "ok",
+                "redis": "ok",
+                "mongo": "unavailable",
+            },
+            "readyz components with mongo down",
+        )
+        resp = http("GET", ticket_path(tenant_a, factory_a, t2), timeout=10.0)
+        CHECKS.eq(resp.status, 200, "GET canonical ticket while mongo down")
+        CHECKS.eq(resp.json, t2_final_snapshot, "canonical ticket intact while mongo down")
+        resp = http("GET", timeline_path(tenant_a, factory_a, t2), timeout=25.0)
+        timeline_error = assert_error(
+            resp, 503, "dependency_unavailable", "timeline while mongo down"
+        )
+        CHECKS.eq(
+            timeline_error["error"]["details"].get("component"),
+            "mongo",
+            "timeline dependency_unavailable component is mongo",
+        )
+
+        # Create one pending outbox row and corrupt its payload while Mongo is
+        # down, so recovery must isolate this poison row from valid pending rows.
+        poison_event = f"{prefix}-poison-create"
+        resp = http(
+            "POST",
+            f"/v1/tenants/{tenant_r}/factories/{factory_r}/tickets",
+            ticket_payload(poison_event, asset_r, "operator_reporter", ts(330), "op-r"),
+            timeout=10.0,
+        )
+        body = assert_applied(resp, 201, poison_event, False, "create poison-row ticket while mongo down")
+        poison_ticket = body["ticket"]["id"]
+        poison_original_payload = psql(
+            "SELECT payload::text FROM projection_outbox "
+            f"WHERE event_id = '{poison_event}'"
+        )
+        CHECKS.ok(
+            psql(
+                "SELECT count(*) FROM projection_outbox "
+                f"WHERE event_id = '{poison_event}' AND processed_at IS NULL"
+            )
+            == "1",
+            "poison outbox row pending while mongo down",
+        )
+        poison_corrupt_payload = json.dumps({"event_id": poison_event, "corrupt": True})
+        psql(
+            "UPDATE projection_outbox SET payload = '"
+            + poison_corrupt_payload.replace("'", "''")
+            + f"'::jsonb WHERE event_id = '{poison_event}'"
+        )
+
+        resp = post_transition(
+            tenant_r,
+            factory_r,
+            t3,
+            trans_payload(
+                t3_resolve_event,
+                "ticket.resolved",
+                "supervisor_technician",
+                "Acknowledged",
+                1,
+                ts(320),
+                "sup-r",
+            ),
+            timeout=10.0,
+        )
+        body = assert_applied(resp, 200, t3_resolve_event, False, "resolve T3 while mongo down")
+        t3_resolved_snapshot = body["ticket"]
+        CHECKS.eq(t3_resolved_snapshot["status"], "Resolved", "T3 resolve status while mongo down")
+        CHECKS.eq(t3_resolved_snapshot["version"], 3, "T3 resolve version while mongo down")
+        CHECKS.eq(
+            t3_resolved_snapshot["cycles"][0]["resolved_at"],
+            ts(320),
+            "T3 resolve timestamp while mongo down",
+        )
+        CHECKS.eq(
+            psql(
+                "SELECT count(*) FROM projection_outbox "
+                f"WHERE event_id LIKE '{prefix}-t3-%' AND processed_at IS NULL"
+            ),
+            "1",
+            "T3 resolve outbox row remains pending while mongo down",
+        )
+        CHECKS.eq(
+            psql(
+                "SELECT count(*) FROM projection_outbox WHERE processed_at IS NULL "
+                f"AND event_id IN ('{poison_event}', '{t3_resolve_event}')"
+            ),
+            "2",
+            "poison and T3 resolve outbox rows both pending while mongo down",
+        )
+        resp = http("GET", "/healthz")
+        CHECKS.eq(resp.status, 200, "healthz unaffected by mongo down")
+    finally:
+        start = compose("start", "mongo")
+        if start.returncode != 0:
+            print(f"WARN: docker compose start mongo failed: {start.stderr}", flush=True)
+        else:
+            try:
+                wait_ready(lambda body: body.get("status") == "ok", timeout=60.0)
+            except Exception as exc:
+                print(f"WARN: readyz not ok after mongo restart: {exc}", flush=True)
+
+    health = wait_ready(lambda body: body.get("status") == "ok", timeout=60.0)
+    CHECKS.eq(health.get("status"), "ok", "readyz ok after mongo restart")
+    t3_expected_events = [
+        (t3_create_event, "ticket.created", 1, "op-r", "operator_reporter", None, ts(300)),
+        (t3_ack_event, "ticket.acknowledged", 1, "sup-r", "supervisor_technician", None, ts(310)),
+        (t3_resolve_event, "ticket.resolved", 1, "sup-r", "supervisor_technician", None, ts(320)),
+    ]
+    timeline_t3 = wait_timeline(
+        tenant_r, factory_r, t3, t3_expected_events, timeout=45.0, interval=0.6
+    )
+    CHECKS.eq(timeline_t3.get("ticket_id"), t3, "T3 timeline ticket_id")
+    CHECKS.eq(timeline_t3.get("derived"), True, "T3 timeline derived flag")
+    check_timeline(
+        timeline_t3["events"], t3_expected_events, tenant_r, factory_r, t3, "T3 timeline"
+    )
+    CHECKS.eq(
+        [event["event_id"] for event in timeline_t3["events"]],
+        [exp[0] for exp in t3_expected_events],
+        "T3 timeline catches up exactly once after mongo restart",
+    )
+    wait_pending_zero(f"{prefix}-t3", timeout=15.0)
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM projection_outbox "
+            f"WHERE event_id LIKE '{prefix}-t3-%' AND processed_at IS NULL"
+        ),
+        "0",
+        "T3 outbox fully processed after mongo catch-up",
+    )
+    resp = http("GET", ticket_path(tenant_r, factory_r, t3))
+    CHECKS.eq(resp.status, 200, "GET T3 after mongo catch-up")
+    CHECKS.eq(resp.json, t3_resolved_snapshot, "T3 canonical snapshot preserved after catch-up")
+
+    # The poison row must have failed alone: attempts incremented, a sanitized
+    # short last_error recorded, processed_at still NULL, while T3 succeeded.
+    poison_deadline = time.time() + 20.0
+    poison_state = ""
+    while time.time() < poison_deadline:
+        poison_state = psql(
+            "SELECT attempts || '|' || coalesce(last_error, 'null') || '|' || "
+            "CASE WHEN processed_at IS NULL THEN 'pending' ELSE 'done' END "
+            f"FROM projection_outbox WHERE event_id = '{poison_event}'"
+        )
+        parts = poison_state.split("|")
+        if (
+            len(parts) == 3
+            and parts[1] == "invalid_payload"
+            and parts[2] == "pending"
+            and parts[0].isdigit()
+            and int(parts[0]) >= 1
+        ):
+            break
+        time.sleep(0.3)
+    parts = poison_state.split("|")
+    CHECKS.eq(len(parts), 3, "poison outbox state shape attempts|last_error|state")
+    CHECKS.ok(parts[0].isdigit() and int(parts[0]) >= 1, "poison outbox attempts incremented")
+    CHECKS.eq(parts[1], "invalid_payload", "poison outbox last_error is sanitized category")
+    CHECKS.ok(len(parts[1]) <= 300, "poison outbox last_error length <= 300")
+    CHECKS.ok(
+        "mongodb://" not in parts[1] and "corrupt" not in parts[1],
+        "poison outbox last_error leaks no connection string or payload",
+    )
+    CHECKS.eq(parts[2], "pending", "poison outbox remains pending while payload is malformed")
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM projection_outbox "
+            f"WHERE event_id = '{t3_resolve_event}' AND processed_at IS NOT NULL"
+        ),
+        "1",
+        "valid T3 row processed despite poison row",
+    )
+
+    # Repairing the payload lets the retry succeed without dropping the row.
+    psql(
+        "UPDATE projection_outbox SET payload = '"
+        + poison_original_payload.replace("'", "''")
+        + f"'::jsonb WHERE event_id = '{poison_event}'"
+    )
+    poison_timeline = wait_timeline(
+        tenant_r,
+        factory_r,
+        poison_ticket,
+        [(poison_event, "ticket.created", 1, "op-r", "operator_reporter", None, ts(330))],
+        timeout=25.0,
+        interval=0.4,
+    )
+    CHECKS.eq(
+        [event["event_id"] for event in poison_timeline["events"]],
+        [poison_event],
+        "poison ticket timeline recovers after payload repair",
+    )
+    repair_deadline = time.time() + 15.0
+    repaired_state = ""
+    while time.time() < repair_deadline:
+        repaired_state = psql(
+            "SELECT CASE WHEN processed_at IS NULL THEN 'pending' ELSE 'done' END || '|' || "
+            "coalesce(last_error, 'null') || '|' || attempts FROM projection_outbox "
+            f"WHERE event_id = '{poison_event}'"
+        )
+        if repaired_state.startswith("done|"):
+            break
+        time.sleep(0.3)
+    CHECKS.eq(
+        "|".join(repaired_state.split("|")[:2]),
+        "done|null",
+        "repaired poison row marked processed and last_error cleared",
+    )
+    CHECKS.ok(
+        repaired_state.split("|")[2].isdigit() and int(repaired_state.split("|")[2]) >= 1,
+        "repaired poison row retains attempt count",
+    )
+
+    # ------------------------------------------------------------------ 11
+    section("11. Concurrency and duplicate event_id handling")
+    resp = http("POST", "/v1/tenants", tenant_payload(f"Tenant C {rid}"))
+    CHECKS.eq(resp.status, 201, "create tenant C status")
+    tenant_c = resp.json["id"]
+    resp = http("POST", f"/v1/tenants/{tenant_c}/factories", factory_payload(f"Factory C {rid}"))
+    CHECKS.eq(resp.status, 201, "create factory C status")
+    factory_c = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_c}/factories/{factory_c}/assets",
+        asset_payload(f"Asset C {rid}", f"QR-C-{rid}"),
+    )
+    CHECKS.eq(resp.status, 201, "create asset C status")
+    asset_c = resp.json["id"]
+
+    def concurrent_posts(request_fns):
+        barrier = threading.Barrier(len(request_fns))
+
+        def worker(fn):
+            barrier.wait(timeout=15.0)
+            return fn()
+
+        with ThreadPoolExecutor(max_workers=len(request_fns)) as pool:
+            futures = [pool.submit(worker, fn) for fn in request_fns]
+            return [future.result(timeout=30.0) for future in futures]
+
+    conc_n = 6
+    conc_create_event = f"{prefix}-conc-create"
+    conc_create_payload = ticket_payload(
+        conc_create_event,
+        asset_c,
+        "operator_reporter",
+        ts(400),
+        "op-c",
+        source_submission_id=f"odk-conc-{rid}",
+        source_form_version="form-v1",
+    )
+    conc_create_url = f"/v1/tenants/{tenant_c}/factories/{factory_c}/tickets"
+    responses = concurrent_posts(
+        [lambda: http("POST", conc_create_url, conc_create_payload) for _ in range(conc_n)]
+    )
+    statuses = sorted(r.status for r in responses)
+    CHECKS.eq(
+        statuses,
+        [200] * (conc_n - 1) + [201],
+        "concurrent creation: one 201 and rest 200",
+    )
+    created = [r for r in responses if r.status == 201]
+    CHECKS.eq(len(created), 1, "concurrent creation: exactly one creator")
+    creator_body = assert_applied(
+        created[0], 201, conc_create_event, False, "concurrent creation winner"
+    )
+    conc_ticket = creator_body["ticket"]["id"]
+    uuid.UUID(conc_ticket)
+    for idx, resp in enumerate(responses):
+        if resp.status == 201:
+            continue
+        replay = assert_applied(
+            resp, 200, conc_create_event, True, f"concurrent creation replay {idx}"
+        )
+        CHECKS.eq(
+            replay["ticket"],
+            creator_body["ticket"],
+            f"concurrent creation replay {idx} snapshot",
+        )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM tickets WHERE id = '{conc_ticket}'"),
+        "1",
+        "concurrent creation: one ticket row",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM ticket_cycles WHERE ticket_id = '{conc_ticket}'"),
+        "1",
+        "concurrent creation: one cycle row",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{conc_create_event}'"),
+        "1",
+        "concurrent creation: one ledger row",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM projection_outbox WHERE event_id = '{conc_create_event}'"),
+        "1",
+        "concurrent creation: one outbox row",
+    )
+    CHECKS.eq(
+        psql(
+            f"SELECT status || '|' || cycle_no || '|' || version "
+            f"FROM tickets WHERE id = '{conc_ticket}'"
+        ),
+        "New|1|1",
+        "concurrent creation: ticket state",
+    )
+
+    conc_ack_event = f"{prefix}-conc-ack"
+    resp = post_transition(
+        tenant_c,
+        factory_c,
+        conc_ticket,
+        trans_payload(
+            conc_ack_event,
+            "ticket.acknowledged",
+            "supervisor_technician",
+            "New",
+            1,
+            ts(410),
+            "sup-c",
+        ),
+    )
+    ack_body = assert_applied(resp, 200, conc_ack_event, False, "concurrent setup ack")
+    CHECKS.eq(ack_body["ticket"]["status"], "Acknowledged", "concurrent setup ack status")
+
+    conc_dup_event = f"{prefix}-conc-dup-resolve"
+    conc_dup_payload = trans_payload(
+        conc_dup_event,
+        "ticket.resolved",
+        "supervisor_technician",
+        "Acknowledged",
+        1,
+        ts(420),
+        "sup-c",
+    )
+    responses = concurrent_posts(
+        [
+            lambda: post_transition(tenant_c, factory_c, conc_ticket, conc_dup_payload)
+            for _ in range(conc_n)
+        ]
+    )
+    CHECKS.eq(
+        [r.status for r in responses],
+        [200] * conc_n,
+        "concurrent duplicate transition: all 200",
+    )
+    non_replayed = [
+        r for r in responses if isinstance(r.json, dict) and r.json.get("replayed") is False
+    ]
+    replayed = [
+        r for r in responses if isinstance(r.json, dict) and r.json.get("replayed") is True
+    ]
+    CHECKS.eq(len(non_replayed), 1, "concurrent duplicate transition: exactly one first apply")
+    CHECKS.eq(len(replayed), conc_n - 1, "concurrent duplicate transition: rest replayed")
+    CHECKS.ok(
+        non_replayed[0].header("idempotent-replay") is None,
+        "concurrent duplicate transition: first apply no replay header",
+    )
+    first_body = assert_applied(
+        non_replayed[0], 200, conc_dup_event, False, "concurrent duplicate transition winner"
+    )
+    for idx, resp in enumerate(replayed):
+        replay_body = assert_applied(
+            resp, 200, conc_dup_event, True, f"concurrent duplicate transition replay {idx}"
+        )
+        CHECKS.eq(
+            replay_body["ticket"],
+            first_body["ticket"],
+            f"concurrent duplicate transition replay {idx} snapshot",
+        )
+    CHECKS.eq(first_body["ticket"]["status"], "Resolved", "concurrent duplicate transition: status")
+    CHECKS.eq(first_body["ticket"]["version"], 3, "concurrent duplicate transition: version 3")
+    CHECKS.eq(first_body["ticket"]["cycle_no"], 1, "concurrent duplicate transition: cycle 1")
+    CHECKS.eq(
+        psql(
+            f"SELECT status || '|' || cycle_no || '|' || version "
+            f"FROM tickets WHERE id = '{conc_ticket}'"
+        ),
+        "Resolved|1|3",
+        "concurrent duplicate transition: ticket row mutated once",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{conc_dup_event}'"),
+        "1",
+        "concurrent duplicate transition: one ledger row",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM projection_outbox WHERE event_id = '{conc_dup_event}'"),
+        "1",
+        "concurrent duplicate transition: one outbox row",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM ticket_cycles WHERE ticket_id = '{conc_ticket}'"),
+        "1",
+        "concurrent duplicate transition: no phantom cycle",
+    )
+
+    conc_other_create = f"{prefix}-conc-other-create"
+    resp = http(
+        "POST",
+        conc_create_url,
+        ticket_payload(conc_other_create, asset_c, "operator_reporter", ts(500), "op-c"),
+    )
+    body = assert_applied(
+        resp, 201, conc_other_create, False, "distinct-event ticket creation"
+    )
+    distinct_ticket = body["ticket"]["id"]
+    conc_other_ack = f"{prefix}-conc-other-ack"
+    resp = post_transition(
+        tenant_c,
+        factory_c,
+        distinct_ticket,
+        trans_payload(
+            conc_other_ack,
+            "ticket.acknowledged",
+            "supervisor_technician",
+            "New",
+            1,
+            ts(510),
+            "sup-c",
+        ),
+    )
+    body = assert_applied(resp, 200, conc_other_ack, False, "distinct-event setup ack")
+    CHECKS.eq(body["ticket"]["status"], "Acknowledged", "distinct-event setup ack status")
+
+    distinct_event_a = f"{prefix}-conc-distinct-a"
+    distinct_event_b = f"{prefix}-conc-distinct-b"
+    distinct_payloads = [
+        trans_payload(
+            distinct_event_a,
+            "ticket.resolved",
+            "supervisor_technician",
+            "Acknowledged",
+            1,
+            ts(520),
+            "sup-c",
+        ),
+        trans_payload(
+            distinct_event_b,
+            "ticket.resolved",
+            "supervisor_technician",
+            "Acknowledged",
+            1,
+            ts(521),
+            "sup-c",
+        ),
+    ]
+    responses = concurrent_posts(
+        [
+            (lambda p=payload: post_transition(tenant_c, factory_c, distinct_ticket, p))
+            for payload in distinct_payloads
+        ]
+    )
+    by_event = {
+        payload["event_id"]: resp
+        for payload, resp in zip(distinct_payloads, responses)
+    }
+    applied = [(eid, resp) for eid, resp in by_event.items() if resp.status == 200]
+    rejected = [(eid, resp) for eid, resp in by_event.items() if resp.status != 200]
+    CHECKS.eq(len(applied), 1, "concurrent distinct transitions: exactly one applied")
+    CHECKS.eq(len(rejected), 1, "concurrent distinct transitions: exactly one rejected")
+    winner_event, winner_resp = applied[0]
+    loser_event, loser_resp = rejected[0]
+    CHECKS.ok(
+        isinstance(winner_resp.json, dict) and winner_resp.json.get("replayed") is False,
+        "concurrent distinct transitions: winner not replayed",
+    )
+    CHECKS.ok(
+        winner_resp.header("idempotent-replay") is None,
+        "concurrent distinct transitions: winner no replay header",
+    )
+    winner_body = assert_applied(
+        winner_resp, 200, winner_event, False, "concurrent distinct transitions winner"
+    )
+    CHECKS.eq(winner_body["ticket"]["status"], "Resolved", "concurrent distinct transitions: status")
+    CHECKS.eq(winner_body["ticket"]["version"], 3, "concurrent distinct transitions: version 3")
+    CHECKS.eq(winner_body["ticket"]["cycle_no"], 1, "concurrent distinct transitions: cycle 1")
+    loser_body = assert_error(
+        loser_resp,
+        409,
+        "stale_ticket_state",
+        "concurrent distinct transitions loser",
+    )
+    CHECKS.ok(
+        loser_resp.header("idempotent-replay") is None,
+        "concurrent distinct transitions: loser first record no replay header",
+    )
+    details = loser_body["error"]["details"]
+    CHECKS.eq(details.get("event_id"), loser_event, "concurrent distinct transitions: loser event_id")
+    CHECKS.eq(
+        details.get("current_status"),
+        "Resolved",
+        "concurrent distinct transitions: loser current_status",
+    )
+    CHECKS.eq(
+        details.get("expected_status"),
+        "Acknowledged",
+        "concurrent distinct transitions: loser expected_status",
+    )
+    CHECKS.eq(
+        details.get("current_cycle_no"),
+        1,
+        "concurrent distinct transitions: loser current_cycle_no",
+    )
+    CHECKS.eq(
+        psql(
+            f"SELECT status || '|' || cycle_no || '|' || version "
+            f"FROM tickets WHERE id = '{distinct_ticket}'"
+        ),
+        "Resolved|1|3",
+        "concurrent distinct transitions: ticket incremented once",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM ticket_cycles WHERE ticket_id = '{distinct_ticket}'"),
+        "1",
+        "concurrent distinct transitions: no phantom cycle",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT outcome || '|' || coalesce(error_code, 'null') FROM event_ledger "
+            f"WHERE event_id = '{winner_event}'"
+        ),
+        "applied|null",
+        "concurrent distinct transitions: winner ledger row",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT outcome || '|' || coalesce(error_code, 'null') FROM event_ledger "
+            f"WHERE event_id = '{loser_event}'"
+        ),
+        "rejected|stale_ticket_state",
+        "concurrent distinct transitions: loser ledger row",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM projection_outbox WHERE event_id = '{winner_event}'"),
+        "1",
+        "concurrent distinct transitions: winner outbox row",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM projection_outbox WHERE event_id = '{loser_event}'"),
+        "0",
+        "concurrent distinct transitions: loser not outboxed",
+    )
+
+    # ------------------------------------------------------------------ 12
+    section("12. Append-only event ledger trigger and cycle FK")
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM pg_constraint WHERE conname = 'event_ledger_cycle_fk' "
+            "AND contype = 'f' AND conrelid = 'event_ledger'::regclass"
+        ),
+        "1",
+        "event_ledger composite cycle FK exists",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM pg_trigger "
+            "WHERE tgname = 'event_ledger_no_update_delete' AND NOT tgisinternal"
+        ),
+        "1",
+        "event_ledger update/delete trigger exists",
+    )
+    update_proc = psql_expect_error(
+        f"UPDATE event_ledger SET actor_id = 'tampered' WHERE event_id = '{t1_create_event}'"
+    )
+    CHECKS.ok(update_proc.returncode != 0, "UPDATE event_ledger fails")
+    CHECKS.ok(
+        "append-only" in (update_proc.stderr or "").lower(),
+        "UPDATE event_ledger error mentions append-only",
+    )
+    delete_proc = psql_expect_error(
+        f"DELETE FROM event_ledger WHERE event_id = '{t1_create_event}'"
+    )
+    CHECKS.ok(delete_proc.returncode != 0, "DELETE event_ledger fails")
+    CHECKS.ok(
+        "append-only" in (delete_proc.stderr or "").lower(),
+        "DELETE event_ledger error mentions append-only",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM event_ledger "
+            f"WHERE event_id = '{t1_create_event}' AND actor_id = 'op-1'"
+        ),
+        "1",
+        "event_ledger row intact after failed UPDATE/DELETE",
+    )
+    orphan_event = f"{prefix}-orphan-cycle"
+    orphan_proc = psql_expect_error(
+        "INSERT INTO event_ledger (event_id, tenant_id, factory_id, ticket_id, cycle_no, "
+        "event_type, actor_id, actor_role, occurred_at, received_at, schema_version, "
+        "payload_digest, outcome, error_code, result) VALUES "
+        f"('{orphan_event}', '{tenant_a}', '{factory_a}', '{t1}', 99, 'ticket.created', "
+        "'op-1', 'operator_reporter', now(), now(), 1, "
+        "'0000000000000000000000000000000000000000000000000000000000000000', "
+        "'applied', NULL, '{}'::jsonb)"
+    )
+    CHECKS.ok(orphan_proc.returncode != 0, "event_ledger insert with missing cycle fails")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{orphan_event}'"),
+        "0",
+        "orphan ledger insert left no row",
+    )
+
+
+def main() -> int:
+    try:
+        run_suite()
+    except Exception as exc:
+        traceback.print_exc()
+        print(f"FAIL: {CHECKS.passed} checks passed before failure: {exc}", flush=True)
+        return 1
+    print(f"PASS: {CHECKS.passed} checks passed", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

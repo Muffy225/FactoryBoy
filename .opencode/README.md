@@ -1,6 +1,6 @@
 # OpenCode Project Setup
 
-This directory holds FactoryBoy's project-level OpenCode configuration guidance and skills. It is guidance only: FactoryBoy is pre-implementation, and nothing described here is a claim about running software.
+This directory holds FactoryBoy's project-level OpenCode configuration guidance and skills. It is guidance only: the pilot product and integrations remain proposed, while a local synthetic-data engine vertical slice is implemented and verified locally (see the [Local verification record](../README.md#local-verification-record-2026-12-29)). Nothing described here is a claim about a deployed pilot or production software.
 
 ## Instruction sources
 
@@ -21,7 +21,7 @@ OpenCode discovers a project skill from this path:
 
 Each `SKILL.md` starts with YAML frontmatter containing a non-empty `name` and `description`. The description states when the agent should load the skill. Supporting files (templates, checklists, examples) stay inside that skill's own directory.
 
-These skills are project-specific working aids for the proposed pilot. They do not add tools, APIs, or integrations, and they do not override the canonical docs.
+These skills are project-specific working aids for the proposed pilot and local engine slice. They do not add tools, APIs, or integrations, and they do not override the canonical docs.
 
 ## Local skills
 
@@ -29,7 +29,7 @@ These skills are project-specific working aids for the proposed pilot. They do n
 | --- | --- | --- |
 | `factoryboy-domain` | Writing or reviewing FactoryBoy docs, ticket states, roles, evidence rules, metrics, or scope for the Indian SMB factory maintenance registry. | [SKILL.md](skills/factoryboy-domain/SKILL.md) |
 | `odk-form-design` | Designing, reviewing, or testing the offline ODK Collect breakdown form, QR asset capture, evidence rules, corrections, or form versioning. | [SKILL.md](skills/odk-form-design/SKILL.md) |
-| `automation-contracts` | Designing or reviewing the event envelope, dedupe and event ledger, outbox and retries, escalation rule, or replay/out-of-order tests across ODK Central, Baserow, n8n, and WhatsApp. | [SKILL.md](skills/automation-contracts/SKILL.md) |
+| `automation-contracts` | Designing or reviewing the event envelope, dedupe and event ledger, outbox and retries, escalation rule, or replay/out-of-order tests across the Rust API/PostgreSQL engine slice and the proposed ODK Central, Baserow, n8n, and WhatsApp integrations. | [SKILL.md](skills/automation-contracts/SKILL.md) |
 | `ai-triage-eval` | Discussing or planning the deferred, default-off local Ollama triage: data boundary, golden set, metrics, gates, logging, and rollback. | [SKILL.md](skills/ai-triage-eval/SKILL.md) |
 
 ## Adding or changing a skill

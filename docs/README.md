@@ -1,18 +1,19 @@
 # Documentation Index
 
-FactoryBoy is a proposed Factory Maintenance Registry for Indian SMB factories. These documents define a two-week paid pilot hypothesis; they do not describe a running product. Start with the root [README](../README.md) and [AGENTS.md](../AGENTS.md).
+FactoryBoy is a proposed Factory Maintenance Registry for Indian SMB factories. These documents define a two-week paid pilot hypothesis; they do not describe a running pilot product. A local synthetic-data engine vertical slice is implemented and verified locally (see the [Local verification record](../README.md#local-verification-record-2026-12-29)). Start with the root [README](../README.md) and [AGENTS.md](../AGENTS.md).
 
 ## Index
 
 | Document | Purpose | Status |
 | --- | --- | --- |
-| [README.md](../README.md) | Product summary, ICP, status, commercial hypothesis, repo map, check command, conventions, and glossary. | Barebones docs; target not achieved |
+| [README.md](../README.md) | Product summary, ICP, status, commercial hypothesis, repo map, local run commands, verification record, conventions, and glossary. | Docs plus local synthetic-data engine vertical slice implemented and verified locally; no pilot product; target not achieved |
 | [AGENTS.md](../AGENTS.md) | Read order, source-of-truth precedence, guardrails, conventions, and verification. | Working agreement |
 | [mvp-scope.md](mvp-scope.md) | Pilot problem, personas, journey, Must/Should/Won’t, ticket state machine and roles, evidence rules, PM minimum, metrics, acceptance scenarios, gates, and open questions. | Proposed pilot scope |
-| [architecture.md](architecture.md) | Proposed context, ownership matrix, IDs/idempotency, outbox, escalation, isolation, security, deployment, backup, config, and verification register. | Proposed; pre-implementation |
+| [architecture.md](architecture.md) | Proposed context, ownership matrix, Rust/C++ engine service and vertical slice, IDs/idempotency, outbox, escalation, isolation, security, deployment, backup, config, and verification register. | Proposed for pilot; engine vertical slice implemented and verified locally (unvalidated for pilot) |
 | [pilot-offer.md](pilot-offer.md) | ICP and disqualifiers, deliverables, pricing hypothesis, MRR math, 14-day plan and gate, prerequisites, conversion terms, budget caveat, and risks. | Unvalidated commercial hypothesis |
 | [runbook.md](runbook.md) | Draft procedures for manual fallback, daily checks, replay, backup/restore, credential rotation, incidents, and AI off-switch. | Draft; finalize during pilot setup |
-| [decisions/0001-stack.md](decisions/0001-stack.md) | ADR for the proposed stack, ownership boundary, alternatives, consequences, and validation items. | Proposed (2026-12-29) |
+| [decisions/0001-stack.md](decisions/0001-stack.md) | ADR for the proposed stack, ownership boundary, alternatives, consequences, and validation items. | Proposed (2026-12-29); partially superseded by 0002 |
+| [decisions/0002-engine-service.md](decisions/0002-engine-service.md) | ADR for the Rust API + C++ transition engine, PostgreSQL/Redis/MongoDB roles, ownership and no-dual-write rules, migration, and validation items. | Proposed (2026-12-29); local slice implemented and verified locally |
 | [pilot-onboarding.md](../templates/pilot-onboarding.md) | Fill-in onboarding and go-live checklist for one pilot factory. | Blank template; copy outside the repo before filling |
 
 ## Conventions and glossary
@@ -22,6 +23,7 @@ Documentation conventions and the canonical glossary live in the root README: [D
 Status labels used here:
 
 - **Verified (as of date)** — claim supported by a recorded, traceable primary source; record the source and recheck before reliance.
+- **Verified locally (as of date)** — claim supported by a recorded local prototype run in the root README's [Local verification record](../README.md#local-verification-record-2026-12-29); local synthetic-data verification only, not pilot or independent validation.
 - **Prior research (source to record)** — un-cited desk research with an as-of date; not yet Verified; record a primary source before external reliance.
 - **To verify** — required before design, build, or go-live dependence.
 - **Proposed** — design or decision awaiting validation or acceptance.

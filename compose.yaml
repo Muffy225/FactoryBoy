@@ -1,0 +1,84 @@
+# Local synthetic-data prototype stack for the FactoryBoy engine vertical slice.
+# Loopback-only ports; no production auth; PostgreSQL trust auth is dev-only.
+# Do not expose this stack publicly and do not use real customer data.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: factoryboy
+      POSTGRES_DB: factoryboy
+      # Dev-only: trust auth on a loopback-only local database with synthetic data.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U factoryboy -d factoryboy"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  mongo:
+    image: mongo:8.0
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongodata:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+  api:
+    build:
+      context: ./engine
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgres://factoryboy@postgres:5432/factoryboy
+      REDIS_URL: redis://redis:6379/
+      MONGODB_URI: mongodb://mongo:27017
+      MONGODB_DATABASE: factoryboy
+      FB_HTTP_ADDR: 0.0.0.0:8080
+      RUST_LOG: info
+      FB_RATE_LIMIT_PER_MINUTE: ${FB_RATE_LIMIT_PER_MINUTE:-120}
+      FB_EVENT_CACHE_TTL_SECONDS: 300
+      FB_PROJECTION_POLL_MS: 500
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mongo:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/factoryboy-api", "healthcheck"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  mongodata:

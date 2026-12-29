@@ -1,6 +1,6 @@
 # Runbook — Draft Operating Procedure
 
-> **Status: Draft; finalize during pilot setup.** This is a proposed procedure, not a record of a working system. No product is deployed, and no commands, URLs, UI paths, or timings are assumed because the interfaces are not yet validated. Complete every `[FILL]` in a private operational copy before go-live; never commit that filled copy.
+> **Status: Draft; finalize during pilot setup.** This is a proposed procedure, not a record of a working pilot system. No pilot product is deployed; the local synthetic-data engine slice and its recorded commands and verification are in the root [README](../README.md#local-verification-record-2026-12-29). Pilot commands, URLs, UI paths, and timings are not assumed here because the pilot interfaces are not yet validated. Complete every `[FILL]` in a private operational copy before go-live; never commit that filled copy.
 
 Use this runbook with [architecture.md](architecture.md), [mvp-scope.md](mvp-scope.md), and the [onboarding checklist](../templates/pilot-onboarding.md). Platform-specific steps belong in a private setup annex once verified. Safety first: FactoryBoy is not a safety or emergency system; if equipment or people are at risk, the factory follows its normal emergency procedure immediately.
 
@@ -17,7 +17,7 @@ Use this runbook with [architecture.md](architecture.md), [mvp-scope.md](mvp-sco
 
 ## Manual fallback
 
-**Trigger:** ODK Collect/Central unavailable or not syncing, n8n/Baserow unavailable, WhatsApp delivery failing, missed escalation, or onboarding not complete for a breakdown.
+**Trigger:** ODK Collect/Central unavailable or not syncing, Rust API/PostgreSQL engine service unavailable, n8n/Baserow unavailable, WhatsApp delivery failing, missed escalation, or onboarding not complete for a breakdown.
 
 1. **Make the plant safe and report normally.** Follow the factory’s existing emergency/phone/WhatsApp procedure. Do not wait for FactoryBoy.
 2. **Log the breakdown manually.** The reporter or supervisor records: local date/time, reporter, asset ID/name, description, photo if safely available, and a temporary reference. Preserve the original message/paper log.
@@ -33,7 +33,7 @@ The support/onboarding lead performs these during the pilot; record date, checke
 | Check | Healthy signal | If abnormal |
 | --- | --- | --- |
 | ODK Central and submissions | Service reachable; expected submissions syncing; no unexplained stuck devices. | Follow manual fallback; check device connectivity/form version; escalate to platform owner. |
-| Event ingestion and ledger | New submissions/actions appear as ledger events with outcomes; no unexplained backlog. | Inspect failed executions and decide replay per [failed-workflow replay](#failed-workflow-replay). |
+| Event ingestion and ledger | New submissions/actions appear in the PostgreSQL event ledger via the Rust API with outcomes; no unexplained backlog. | Inspect failed executions and decide replay per [failed-workflow replay](#failed-workflow-replay). |
 | n8n workflows | Active and no unresolved failed executions. | Review failure, fix configuration, replay same event ID safely. |
 | Notification outbox | No unexpected stuck/pending rows; retries and failures reviewed; blocked opt-ins handled. | Trigger manual fallback; sanitize and record error; escalate provider issues. |
 | Ticket workflow | Unacknowledged cycles past threshold have an escalation attempt or fallback; no impossible states. | Check escalation evaluation, ledger outcome, and outbox; escalate. |
@@ -47,7 +47,7 @@ The support/onboarding lead performs these during the pilot; record date, checke
 **Use when:** an n8n execution failed, a submission was received but no ticket appeared, a ticket did not transition, a ledger/outbox write is incomplete, or a delivery outcome is unknown.
 
 1. **Record the facts:** event ID if known, ticket/cycle, outbox row, execution reference, observed state, and time. Do not guess or fabricate IDs.
-2. **Inspect before acting:** check the event ledger for the event ID and outcome, the ticket’s current status/cycle, outbox rows, and provider status if available. Never delete ledger rows, directly edit status/cycle fields, or invent a new event ID for the same action.
+2. **Inspect before acting:** check the PostgreSQL event ledger (through the Rust API or approved read-only access) for the event ID and outcome, the ticket’s current status/cycle, outbox rows, and provider status if available. Never delete ledger rows, directly edit status/cycle fields, or invent a new event ID for the same action.
 3. **Branch by failure point:**
    - *Event never recorded/claimed:* re-deliver the original payload with the same event ID through the approved ingress.
    - *Event recorded but outbox/notification missing:* reconcile by creating or retrying the missing outbox row under its dedupe key using the approved support procedure; do not change ticket state again.
@@ -59,10 +59,10 @@ The support/onboarding lead performs these during the pilot; record date, checke
 
 ## Backup, export, and restore
 
-- **Backups (schedule and retention to set before go-live):** encrypted backups of Baserow, ODK Central database plus media/forms, and n8n workflow definitions; secrets are held in the approved secret store, not plain backups. Location is India-region, access is restricted, and backup success/freshness is checked daily.
-- **Export before risky changes:** take a fresh verified export/backup before form changes, configuration migrations, version upgrades, or credential changes, and at Day-14/exit.
-- **Restore drill:** restore into an isolated environment, not straight over production. Restore data stores and media, provision secrets through the approved store, then verify: ticket/cycle/ledger counts, sampled evidence links and photos, outbox state, factory configuration, and owner summary. Record scope, date, result, and gaps. Any production restore requires incident-commander approval.
-- **Exports contain customer data.** Store encrypted and access-controlled; never commit to this repository. At exit, export ODK evidence and linked corrections, Baserow tables/configuration/ledger, and reports; verify completeness and readability without n8n, then return/delete per DPA and retention schedule. Restore/export procedures and tools are **To verify**.
+- **Backups (schedule and retention to set before go-live):** encrypted backups of PostgreSQL engine data (canonical tenants/factories/assets, tickets/cycles, event ledger, projection outbox, later notification outbox), MongoDB timeline projection (rebuildable from PostgreSQL, backed up as well), Baserow (non-engine config, PM register, report views, projections), ODK Central database plus media/forms, and n8n workflow definitions; secrets are held in the approved secret store, not plain backups. Location is India-region, access is restricted, and backup success/freshness is checked daily.
+- **Export before risky changes:** take a fresh verified export/backup before form changes, configuration migrations, version upgrades, engine migrations, or credential changes, and at Day-14/exit.
+- **Restore drill:** restore into an isolated environment, not straight over production. Restore data stores and media, provision secrets through the approved store, then verify: ticket/cycle/ledger counts, projection state (or rebuild MongoDB from PostgreSQL), sampled evidence links and photos, outbox state, factory configuration, and owner summary. Record scope, date, result, and gaps. Any production restore requires incident-commander approval.
+- **Exports contain customer data.** Store encrypted and access-controlled; never commit to this repository. At exit, export ODK evidence and linked corrections, PostgreSQL engine data (tenants/factories/assets, tickets/cycles, event ledger), Baserow non-engine configuration/PM/report views, and reports; verify completeness and readability without n8n, then return/delete per DPA and retention schedule. Restore/export procedures and tools are **To verify**.
 
 ## Credential rotation
 

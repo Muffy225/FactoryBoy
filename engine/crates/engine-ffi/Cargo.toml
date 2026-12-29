@@ -1,0 +1,13 @@
+[package]
+name = "factoryboy-engine-ffi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Safe Rust bindings to the FactoryBoy C++ transition engine (C ABI v1)."
+
+[lib]
+name = "factoryboy_engine_ffi"
+path = "src/lib.rs"
+
+[build-dependencies]
+cc = "1.16.0"

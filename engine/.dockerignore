@@ -1,0 +1,9 @@
+# Exclude local build outputs, tests, and VCS metadata from the Docker build context.
+target
+crates/*/tests
+tests
+native/engine/build
+**/*.exe
+**/*.dll
+**/*.pdb
+.git

@@ -1,8 +1,8 @@
 # MVP Scope — 14-Day Paid Pilot
 
-- **Status:** Proposed pilot scope. Nothing here is implemented or tested.
+- **Status:** Proposed pilot scope. The pilot workflow, integrations, and commercial parts are not implemented or pilot-tested; only the local synthetic-data engine vertical slice is implemented and verified locally (see the [Local verification record](../README.md#local-verification-record-2026-12-29)).
 - **Commercial context:** Target ₹30,000 contracted MRR within 14 days; pricing and demand are unvalidated hypotheses. See [pilot-offer.md](pilot-offer.md).
-- **Stack context:** [ADR 0001](decisions/0001-stack.md) and [architecture.md](architecture.md). Terms follow the [glossary](../README.md#glossary).
+- **Stack context:** [ADR 0001](decisions/0001-stack.md), [ADR 0002](decisions/0002-engine-service.md), and [architecture.md](architecture.md). Terms follow the [glossary](../README.md#glossary).
 
 ## Problem and personas
 
@@ -23,7 +23,7 @@ The workflow roles are **proposed**. Role-to-person mapping, separation of dutie
 2. **Configure:** capture factory profile (timezone, language, shifts/business hours, holidays, categories, criticality, currency INR, escalation contact, notification recipients), 10–25 critical assets, users, and PM checklist.
 3. **Label assets:** print QR labels for the agreed assets and courier them to the factory; place and test-scan them.
 4. **Capture a breakdown offline:** an operator scans the asset QR label in ODK Collect, completes one breakdown form (asset confirmation, description/category, photo), and submits. Offline submissions sync when connectivity returns.
-5. **Create ticket and notify:** orchestration accepts the raw submission event, deduplicates it by event ID, creates cycle 1 of a ticket in `New`, records the event in the ledger, and enqueues an outbound WhatsApp notification to the maintenance supervisor.
+5. **Create ticket and notify:** the Rust API accepts the submission event, deduplicates it by event ID in PostgreSQL, creates cycle 1 of a ticket in `New`, records the event in the append-only PostgreSQL event ledger, and (later) enqueues an outbound WhatsApp notification to the maintenance supervisor through the outbox.
 6. **Acknowledge and resolve:** the supervisor acknowledges (`Acknowledged`) and later resolves (`Resolved`), each as a uniquely identified event.
 7. **Verify or challenge:** the operator/reporter verifies (`Verified`) or reports `Still Down`; the owner/manager may verify or reopen. Still Down, failed verification, or recurrence produces `Reopened` and starts a new cycle requiring fresh acknowledgement.
 8. **Run PM basics:** the factory records PM checklist items with due dates, completion, and overdue visibility.
@@ -40,7 +40,7 @@ The workflow roles are **proposed**. Role-to-person mapping, separation of dutie
 - **One escalation rule:** an unacknowledged ticket in `New` or `Reopened` past the factory-configured threshold during business hours notifies the configured escalation contact once per cycle. Threshold is set during onboarding.
 - **Outbound WhatsApp notifications** for new/reopened tickets and escalations, via a durable outbox with retry/failure visibility. Inbound WhatsApp ticket actions are not included.
 - **Basic PM register:** asset-linked checklist items with due date, completion status/date/by, and overdue views. No automatic recurrence engine.
-- **Short owner summary:** open tickets, ageing, repeat breakdowns, PM overdue/completion, and delivery/escalation failures, at an agreed cadence and at Day 14; assembled from Baserow views/export, not a custom report builder.
+- **Short owner summary:** open tickets, ageing, repeat breakdowns, PM overdue/completion, and delivery/escalation failures, at an agreed cadence and at Day 14; assembled from Baserow views/export and engine read models, not a custom report builder.
 - **Evidence and audit rules:** ODK evidence is append-only in practice; corrections are new linked submissions, never silent edits. Workflow changes go through unique events and the ledger.
 - **Idempotency and manual fallback:** duplicate submissions/events do not duplicate tickets, transitions, cycles, or notifications; fallback procedure exists and is rehearsed.
 - **Tested backup/restore, access control, consent/retention/DPA steps, and UAT** before go-live.
@@ -97,14 +97,14 @@ The workflow roles are **proposed**. Role-to-person mapping, separation of dutie
 - No direct `New → Resolved`, no `Acknowledged → Verified`, no verification from `Reopened`, and no deletion of a cycle. Invalid transitions are rejected without changing ticket state.
 - Only current-cycle fields are shown as the ticket status; prior cycles are retained as history. A ticket is “Closed” in reports only while its current cycle is `Verified`.
 - `Still Down` and `Reopen` both result in the same status (`Reopened`) but are different events/reasons. Operator/reporter can trigger `Still Down`; owner/manager can trigger `Reopen` after failed verification or recurrence. Whether owner/manager may also use Still Down is an open question; default is the table above.
-- Proposed roles are not implemented. One person may hold multiple roles in a small factory, but self-verification and separation-of-duties rules are confirmed per pilot.
+- Role permissions are proposed. The local engine slice enforces the transition role matrix for unverified caller-claimed roles (`actor_role`); production authentication, identity mapping, and ODK/Baserow action interfaces are not implemented. One person may hold multiple roles in a small factory, but self-verification and separation-of-duties rules are confirmed per pilot.
 
 ## Evidence and immutability rules
 
 - **ODK Central is the raw evidence store:** original submissions, photos, form version, timestamps, submitter/device identifiers as available. It is **not automatically immutable**; access and edit rights must be restricted and audited.
 - **No silent edits or deletions.** A correction is a new ODK submission that explicitly references the original submission/`instanceID`, states the reason and corrected values, and identifies the submitter and time. The original remains stored and both records are linked.
-- **Baserow is current state and references:** it stores current ticket/cycle fields, PM register, configuration, and pointers to relevant ODK submission IDs. It does not replace the raw evidence store.
-- **Append-only event history:** every state-affecting action gets a new durable unique `event_id` in the Baserow event ledger with actor, timestamp, event type, ticket/cycle, and outcome. Direct edits to status/cycle fields are not an approved operating path.
+- **Canonical engine state and references:** PostgreSQL via the Rust API is the sole writer of tenant/factory/asset/QR mapping and current ticket/cycle state, cycle history, timestamps, and source references (`source_submission_id` / source form version). Baserow is the operational UI and owns non-engine registers/config (PM register, report definitions, recipients, escalation thresholds, business hours) plus read-only projections of engine-managed fields later. Neither replaces the raw evidence store.
+- **Append-only event history:** every state-affecting action gets a new durable unique `event_id` in the PostgreSQL append-only `event_ledger` (written by the Rust API in the same transaction as the state change) with actor, timestamp, event type, ticket/cycle, outcome, and payload digest; the C++ transition module validates transitions. Direct edits to status/cycle fields are not an approved operating path, and direct Baserow status/cycle edits are disabled.
 - **Corrections affecting workflow** (for example, wrong asset or category) are handled as a new linked event with a new `event_id`; existing ledger rows and prior transitions are not overwritten. How the workflow side records a correction without an invalid transition is finalized in the architecture build.
 - **One ODK `instanceID` is not a ticket or lifecycle ID.** It may seed the creation event ID, but every later action uses its own event ID. Ticket ID is stable across cycles.
 
@@ -167,7 +167,7 @@ These are required UAT scenarios; they are not results. Passing requires evidenc
 
 - **Pricing and conversion are hypotheses.** ₹10,000/month and the 14-day target are not validated.
 - **Budget ambiguity:** assume “under ₹10,000” is a one-time launch cash cap excluding founder time; confirm whether monthly, what it covers, and who approves spend.
-- **External integration facts** in ADR 0001 are prior research as of 2026-12-29; auth/API limits, QR prefill in the target Collect version, Baserow dedupe/atomicity, n8n semantics, WhatsApp template approval/India rates, and Ollama performance are [To verify](architecture.md#integration-verification-register).
+- **External integration facts** in ADR 0001 are prior research as of 2026-12-29; auth/API limits, QR prefill in the target Collect version, Baserow projection/API behaviour, n8n semantics, WhatsApp template approval/India rates, and Ollama performance are [To verify](architecture.md#integration-verification-register). Engine validation items T11–T16 are **Verified locally** only (synthetic-data prototype; see the [Local verification record](../README.md#local-verification-record-2026-12-29)); T17 and all pilot integrations remain To verify.
 - **Roles and staffing:** who verifies when the reporter is unavailable; whether self-verification is allowed; whether supervisor and technician are separate people.
 - **Devices/connectivity:** who owns the devices used for ODK Collect, whether offline sync works at the plant, and who is trained to sync.
 - **QR labels:** label material/placement, asset naming, printing/courier lead time, and replacement process.

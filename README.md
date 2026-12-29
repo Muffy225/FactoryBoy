@@ -1,78 +1,483 @@
 # FactoryBoy
 
-FactoryBoy is a proposed **Factory Maintenance Registry** for Indian SMB factories: offline QR-based breakdown capture, ticket routing and escalation, a basic preventive-maintenance (PM) register, and short owner reporting. Optional local AI triage is deferred and off by default. FactoryBoy is unrelated to the Python `factory_boy` library.
+FactoryBoy is a proposed **Factory Maintenance Registry** for Indian SMB factories. The pilot workflow covers offline QR-based breakdown capture, ticket routing and escalation, a basic preventive-maintenance (PM) register, and short owner reporting. Optional local AI triage is deferred and off by default. FactoryBoy is unrelated to the Python `factory_boy` library.
 
-**Status (2026-12-29):** Barebones documentation only. There is no running product, deployment, pilot customer, revenue, or validated vendor integration. Stack choices are proposed. The 14-day ₹30,000 contracted MRR target is an unvalidated hypothesis and has not been achieved.
+**Status (2026-12-29):** Documentation plus a **local synthetic-data Rust + C++ engine vertical slice implemented and verified locally**. The slice includes the pure C++ transition engine, Rust FFI/core crates, Axum HTTP API, PostgreSQL/Redis/MongoDB persistence, Docker Compose stack, and end-to-end tests; commands and outcomes are recorded in the [Local verification record](#local-verification-record-2026-12-29). It is a localhost-only prototype with no production authentication and is **not** a pilot product: there is no pilot customer, deployment, revenue, production auth, UI, or validated vendor integration. The 14-day ₹30,000 contracted MRR target is an unvalidated hypothesis and has not been achieved.
 
-## Ideal customer profile (ICP)
+## Contents
 
-Single-site Indian SMB factories that:
+- [What it does](#what-it-does)
+- [Current status](#current-status)
+- [Commercial hypothesis](#commercial-hypothesis)
+- [How the system fits together](#how-the-system-fits-together)
+- [Ticket workflow and roles](#ticket-workflow-and-roles)
+- [Databases and data ownership](#databases-and-data-ownership)
+- [Repository map](#repository-map)
+- [Operating the kit now](#operating-the-kit-now)
+- [Engine vertical slice (implemented locally)](#engine-vertical-slice-implemented-locally)
+- [Local verification record (2026-12-29)](#local-verification-record-2026-12-29)
+- [Safety, privacy, and scope limits](#safety-privacy-and-scope-limits)
+- [Documentation map](#documentation-map)
+- [Documentation conventions](#documentation-conventions)
+- [Glossary](#glossary)
 
-- have recurring unplanned breakdowns and rely on paper, phone calls, or WhatsApp to report them;
-- can name an owner/manager sponsor and a maintenance supervisor or technician;
-- can nominate **10–25 critical assets** for a narrow two-week pilot; and
-- have operators and supervisors who can use a smartphone with the offline capture app and receive WhatsApp notifications.
+## What it does
 
-Full ICP and disqualifiers: [docs/pilot-offer.md](docs/pilot-offer.md).
+A factory operator scans an asset QR code and reports a breakdown using an offline form (photo optional/required per the pilot design). The report creates a **ticket**. A supervisor acknowledges and resolves it; the operator or owner verifies the fix. If the asset is still down, verification fails, or the problem recurs, the ticket is **reopened** on the same ticket as a new work cycle that must be acknowledged again. The owner gets a short summary; one escalation rule covers unacknowledged tickets during business hours.
 
-## Pilot offer and commercial hypothesis
+The narrow two-week pilot hypothesis:
+
+- **Scope:** 10–25 critical assets per factory; one offline breakdown form with photo/QR; one ticket workflow; one PM checklist/register; one escalation rule; one short owner summary.
+- **Deferred:** full PM recurrence engine, AI triage, multi-language/multi-country rollout, custom reports, notifications/dashboards/UI not built yet.
+- **Explicitly out of scope:** PLC/sensor integration, ERP, inventory, CCTV, predictive maintenance, AI autopilot, inbound WhatsApp actions during the pilot, per-client hardware or servers.
+
+**Ideal customer:** single-site Indian SMB factories with recurring breakdowns reported by paper/phone/WhatsApp, a named owner/manager sponsor, a supervisor or technician, 10–25 nominated critical assets, smartphone-capable operators/supervisors, and WhatsApp notification reach. Full ICP and disqualifiers: [docs/pilot-offer.md](docs/pilot-offer.md).
+
+## Current status
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| Documentation scaffold, ADRs, local skills, repository checker | **Present and checked** | `python tools/check_repo.py` passes. |
+| C++ transition module (`engine/native/engine`) | **Implemented; native tests pass locally (2026-12-29)** | Pure C ABI v1; exhaustive transition matrix, input validation, null-pointer and cycle/reason checks; 10,012 C++ checks passed. |
+| Rust FFI wrapper (`engine/crates/engine-ffi`) and complete C++ transition coverage | **Implemented; tests pass locally (2026-12-29)** | Links the C++ static library on Windows GNU; layout/FFI tests pass; build/test binary needs no MinGW C++ runtime DLLs. |
+| Rust workspace (`core`, `engine-ffi`, `infra`, `api`) | **Implemented locally; 27 Rust tests pass (2026-12-29)** | `core` 19 tests (7 digest + 6 transitions + 6 wire), `engine-ffi` 7, `infra` projection sanitization 1. |
+| Rust API + PostgreSQL/Redis/MongoDB + Compose + e2e | **Implemented locally as a synthetic-data prototype; verified locally (2026-12-29)** | All four Compose services healthy; `engine/tests/e2e.py` PASS with 1,470 checks across sections 1–12. Verification-register T11–T16 are **Verified locally** only, not pilot-validated. |
+| Pilot integrations (ODK Central, Baserow, n8n, WhatsApp) | **Proposed; not built** | Integration register T1–T8, T17 are **To verify**. |
+| Auth, lifecycle action UI, PM register, notification outbox/escalation, AI triage | **Proposed / deferred** | No production auth in the slice; `actor_id`/`actor_role` are unverified caller claims. AI is default-off. |
+
+## Commercial hypothesis
 
 > **Unvalidated hypothesis — not an offer, forecast, or result.** Pricing, budget, conversion, and timelines must be confirmed with customers and counsel.
 
 - **Target:** ₹30,000 contracted MRR within 14 days, with the first month collected by Day 14.
-- **Hypothesis mix:** 3 paid factories × ₹10,000/month = ₹30,000/month. An alternative mix such as 6 × ₹5,000/month is allowed. The pricing itself is not validated.
-- **MRR definition:** signed, paid monthly subscription only. Excludes letters of intent, free pilots, setup fees, and pipeline.
-- **Reporting:** contracted MRR (signed paid subscriptions), cash collected, and go-lives are reported separately; none is implied by the other.
-- **Budget caveat:** “under ₹10,000 budget” is ambiguous. Current assumption: a **one-time launch cash cap**, excluding founder time. Confirm whether it is monthly and what it must cover. No vendor prices are assumed in these docs.
+- **Hypothesis mix:** 3 paid factories × ₹10,000/month = ₹30,000/month; an alternative mix such as 6 × ₹5,000/month is allowed. Pricing itself is not validated.
+- **MRR definition:** signed, paid monthly subscription only. Excludes letters of intent, free pilots, setup fees, and pipeline. Contracted MRR, cash collected, and go-lives are reported separately.
+- **Budget caveat:** “under ₹10,000 budget” is ambiguous. Working assumption: a **one-time launch cash cap**, excluding founder time; confirm whether it is monthly and what it must cover.
 
-Details: [docs/pilot-offer.md](docs/pilot-offer.md), [docs/mvp-scope.md](docs/mvp-scope.md), and [docs/decisions/0001-stack.md](docs/decisions/0001-stack.md).
+Details: [docs/pilot-offer.md](docs/pilot-offer.md), [docs/mvp-scope.md](docs/mvp-scope.md), [ADR 0001](docs/decisions/0001-stack.md), [ADR 0002](docs/decisions/0002-engine-service.md).
+
+## How the system fits together
+
+The existing stack stays in scope; the Rust/C++ engine is added **alongside** ODK Central, Baserow, n8n, and WhatsApp. Ownership rules are decided in [ADR 0002](docs/decisions/0002-engine-service.md) and detailed in [docs/architecture.md](docs/architecture.md).
+
+```text
+Factory users (operator/reporter, supervisor/technician, owner/manager)
+   |  offline QR scan, breakdown photo/form
+   v
+ODK Collect ---> ODK Central (raw evidence, linked corrections)
+                       |
+                       | submission/event references (later; To verify)
+                       v
+                    n8n (stateless orchestration; no durable business state)
+                       |
+                       | lifecycle commands (later; To verify)
+                       v
+      Rust API + C++ transition engine  <----> WhatsApp Cloud API (outbound later)
+      (sole writer of engine-managed state)
+         |
+         +--> PostgreSQL: canonical tenants/factories/assets/QR,
+         |                tickets/cycles/history, event_ledger,
+         |                projection outbox (notification outbox later)
+         +--> Redis: ephemeral rate-limit counters + event-result cache (fail-open)
+         +--> MongoDB: rebuildable ticket_events timeline projection
+         |
+         +--> Baserow: operational UI + non-engine config/registers
+                       (PM register, reports, recipients, escalation thresholds,
+                        business hours; read-only engine projections later)
+```
+
+- **PostgreSQL** is the single authority for engine-managed state and the append-only event ledger.
+- **C++** owns only the deterministic transition matrix and cycle arithmetic behind a versioned C ABI.
+- **Redis** is bounded and ephemeral: rate limits and an event-result cache only; no locks; failure never changes canonical state.
+- **MongoDB** is a rebuildable read model for the ticket timeline, fed asynchronously from PostgreSQL's projection outbox. It is never consulted for transitions, authorization, or idempotency.
+- **Baserow** remains operational UI and owner of non-engine registers/config; direct edits to engine-managed status/cycle fields are disabled before projections are enabled.
+- **n8n** remains stateless orchestration; retries are safe because every lifecycle action carries a unique durable `event_id`.
+- **ODK Central** owns raw evidence; PostgreSQL stores only source references (`source_submission_id`, `source_form_version`), never raw photos or free-text evidence.
+- **No dual writers:** never run Baserow and the engine as competing ticket authorities.
+
+Only the Rust API + C++ engine, PostgreSQL, Redis, and MongoDB parts of this diagram are implemented locally. ODK, n8n, Baserow, WhatsApp, and notification paths are not built or connected.
+
+## Ticket workflow and roles
+
+Canonical workflow from [docs/mvp-scope.md](docs/mvp-scope.md); the C++ engine enforces this exact matrix:
+
+| Action / event | From → To | Allowed role(s) | Cycle effect |
+| --- | --- | --- | --- |
+| Create (`ticket.created`) | (none) → `New` | `operator_reporter` | Starts cycle 1 |
+| Acknowledge (`ticket.acknowledged`) | `New` or `Reopened` → `Acknowledged` | `supervisor_technician` | Unchanged; fresh acknowledgement required on a reopened cycle |
+| Resolve (`ticket.resolved`) | `Acknowledged` → `Resolved` | `supervisor_technician` | Unchanged |
+| Verify (`ticket.verified`) | `Resolved` → `Verified` | `operator_reporter` or `owner_manager` | Unchanged; normal successful end state of a cycle |
+| Still Down (`ticket.still_down`) | `Resolved` → `Reopened` | `operator_reporter` | New cycle (`cycle_no` + 1), reason `still_down` |
+| Reopen (`ticket.reopened`) | `Resolved` → `Reopened` | `owner_manager` | New cycle (+1), reason `failed_verification` |
+| Reopen (`ticket.reopened`) | `Verified` → `Reopened` | `owner_manager` | New cycle (+1), reason `recurrence`; prior cycle keeps `verified_at` |
+
+Rules that always hold:
+
+- `cycle_no` starts at 1 and increments by exactly 1 only on entry to `Reopened`.
+- **`Closed` is a reporting label, never a status.** A verified ticket with no open cycle may be reported as Closed. `Verified` is the normal successful end state.
+- Every lifecycle action carries a globally unique `event_id`. Replaying the same `event_id` with the same payload returns the recorded outcome without mutation. Reusing the same `event_id` with a different payload is a conflict with no mutation.
+- Expected `status` and `cycle_no` are checked on each transition; stale expectations are rejected.
+- An ODK `instanceID` may seed a creation event ID only; every later action needs a new `event_id`.
+
+Roles are **proposed** and unverified. The local vertical slice has **no production authentication**; `actor_id` and `actor_role` are caller claims, and role rejections are workflow rules, not a security boundary.
+
+## Databases and data ownership
+
+| Store | Role in the engine slice | Authoritative? |
+| --- | --- | --- |
+| **PostgreSQL** | Tenants, factories, assets/QR mapping, tickets, cycles/history, append-only `event_ledger` (PK `event_id`), transactional projection outbox | **Yes — sole system of record for engine-managed state** |
+| **Redis** | Rate-limit counters and short-lived event-result cache; no locks; fail-open | No — loss only resets limits/cache |
+| **MongoDB** | `ticket_events` timeline projection fed from the PostgreSQL outbox; idempotent upsert by `event_id`; no raw evidence | No — derived and rebuildable |
+| **ODK Central** (proposed) | Raw submissions, photos, form versions, linked corrections | Yes for raw evidence only |
+| **Baserow** (proposed) | Operational UI; PM register, report definitions, recipients, escalation thresholds, business hours, non-engine config; read-only projections later | Yes for non-engine config only |
+| **n8n** (proposed) | Stateless workflow orchestration; calls the Rust API | No durable business state |
 
 ## Repository map
 
 | Path | Purpose |
 | --- | --- |
-| [AGENTS.md](AGENTS.md) | Read order, source-of-truth precedence, and working guardrails for agents and contributors. |
-| [docs/README.md](docs/README.md) | Documentation index and glossary/convention pointers. |
-| [docs/mvp-scope.md](docs/mvp-scope.md) | Pilot scope, ticket workflow and roles, evidence rules, PM minimum, metrics, and acceptance scenarios. |
-| [docs/architecture.md](docs/architecture.md) | Proposed system context, ownership boundaries, idempotency, notifications, security, deployment, and verification register. |
-| [docs/pilot-offer.md](docs/pilot-offer.md) | Unvalidated commercial offer, ICP, pricing hypothesis, 14-day plan, gates, and risks. |
-| [docs/runbook.md](docs/runbook.md) | Draft operating procedures for fallback, health checks, replay, backup/restore, credentials, and AI off-switch. |
-| [docs/decisions/0001-stack.md](docs/decisions/0001-stack.md) | Proposed stack decision record. |
+| [AGENTS.md](AGENTS.md) | Read order, source-of-truth precedence, guardrails, and verification for agents/contributors. |
+| [docs/README.md](docs/README.md) | Documentation index. |
+| [docs/mvp-scope.md](docs/mvp-scope.md) | Pilot scope, workflow states/roles, evidence rules, PM minimum, metrics, acceptance scenarios, gates. |
+| [docs/architecture.md](docs/architecture.md) | System context, ownership matrix, engine slice contract, idempotency, security, deployment, verification register. |
+| [docs/pilot-offer.md](docs/pilot-offer.md) | Unvalidated commercial offer, ICP, pricing hypothesis, 14-day plan, gates, risks. |
+| [docs/runbook.md](docs/runbook.md) | Draft procedures for fallback, daily checks, replay, backup/restore, credential rotation, incidents, AI off-switch. |
+| [docs/decisions/0001-stack.md](docs/decisions/0001-stack.md) | ADR for the proposed pilot stack (partially superseded by 0002). |
+| [docs/decisions/0002-engine-service.md](docs/decisions/0002-engine-service.md) | ADR for the Rust API + C++ engine, database roles, ownership and no-dual-write rules. |
 | [templates/pilot-onboarding.md](templates/pilot-onboarding.md) | Blank per-pilot onboarding checklist; copy outside the repo before filling. |
-| [.opencode/README.md](.opencode/README.md) | OpenCode guidance, instruction sources, and the local skills index. |
-| [tools/README.md](tools/README.md) | Repository checker coverage, limitations, and indexing/search notes. |
+| [.opencode/README.md](.opencode/README.md) | Local skills index and OpenCode configuration notes. |
+| [tools/README.md](tools/README.md) | Repository checker coverage, limitations, and indexing notes. |
+| [tools/check_repo.py](tools/check_repo.py) | Read-only stdlib repository checker. |
+| [engine/Cargo.toml](engine/Cargo.toml) | Rust workspace manifest for the engine crates. |
+| [engine/native/engine/factoryboy_engine.h](engine/native/engine/factoryboy_engine.h) | C ABI v1 header for the pure transition engine (32-byte input, 20-byte output structs). |
+| [engine/crates/engine-ffi/src/lib.rs](engine/crates/engine-ffi/src/lib.rs) | Safe Rust wrapper over the C ABI and build script link. |
+| [engine/crates/core/src/lib.rs](engine/crates/core/src/lib.rs) | Domain enums, transition evaluation, and canonical digest helpers. |
+| [engine/crates/infra/src/store.rs](engine/crates/infra/src/store.rs) | PostgreSQL commands, event-ledger idempotency, cycle history, and Redis cache integration. |
+| [engine/crates/api/src/main.rs](engine/crates/api/src/main.rs) | Axum API server, routes, middleware, configuration, and healthcheck subcommand. |
+| [engine/migrations/202612290001_init.sql](engine/migrations/202612290001_init.sql) | PostgreSQL schema, constraints, append-only ledger triggers, and projection outbox. |
+| [compose.yaml](compose.yaml) | Local synthetic-data stack: PostgreSQL, Redis, MongoDB, and API on loopback ports. |
+| [engine/Dockerfile](engine/Dockerfile) | Multi-stage local prototype image build for `factoryboy-api`. |
+| [engine/tests/e2e.py](engine/tests/e2e.py) | Stdlib end-to-end checks against the running local stack (sections 1–12). |
+| [engine/native/engine/run_tests.ps1](engine/native/engine/run_tests.ps1) | PowerShell script to compile and run the C++ engine test suite. |
 
-## Local checks
+These files are present and verified locally as a synthetic-data prototype only; they are not a pilot system.
+
+## Operating the kit now
+
+### Prerequisites observed on this machine (2026-12-29)
+
+- Windows with PowerShell.
+- Python 3.9+ (stdlib only; used by `tools/check_repo.py` and `engine/tests/e2e.py`).
+- Rust **1.101.0** (`rustc 1.101.0 (4fe83d837 2026-12-22)`, `cargo 1.101.0`) with the default GNU toolchain `stable-x86_64-pc-windows-gnu`, installed under `$env:USERPROFILE\.cargo\bin`.
+- MinGW/MSYS2 UCRT64 **g++ 16.2.0** at `C:\msys64\ucrt64\bin` (used by the engine build script; no MSVC is required).
+- Docker Desktop **29.7.2** and Docker Compose **v5.5.0** (running; needed for the local PostgreSQL/Redis/MongoDB + API stack).
+
+Do **not** create a `.env` file inside the repository: `tools/check_repo.py` rejects any `.env` or `.env.*` file except `.env.example`, even if it would be git-ignored. Put local settings in your shell/environment or an external secret store. The Compose file supplies its own non-secret local dev values.
+
+### 1. Check the repository (verified)
 
 From the repository root:
 
-```text
+```powershell
 python tools/check_repo.py
 ```
 
-`python tools/check_repo.py` checks required files, `opencode.json`, skill frontmatter, local links, env hygiene, and a limited secret scan; see [tools/README.md](tools/README.md) for exact checks and limitations. There are no product install, start, or deploy commands yet.
+Checks required files, `opencode.json`, skill frontmatter, local Markdown links, env hygiene, and a limited secret scan. It must end with `Result: PASS (all checks passed)`.
+
+### 2. Run the C++ engine tests (verified: 10,012 checks, 0 failures)
+
+From the repository root:
+
+```powershell
+$env:PSExecutionPolicyPreference = 'Bypass'
+powershell -File engine/native/engine/run_tests.ps1
+```
+
+Expected tail:
+
+```text
+engine_test: 10012 checks, 0 failure(s)
+RESULT: PASS
+Native engine tests passed.
+```
+
+Notes:
+
+- The script compiles `engine.cpp` + `engine_test.cpp` with `g++` into `engine/native/engine/build/` (git-ignored) and runs the binary.
+- The execution-policy line only applies to that child PowerShell process; it does not change system policy. Without it, this machine's default Restricted policy blocks `powershell -File`.
+- A companion `engine/native/engine/run_tests.sh` exists but was **not executed** in this Windows environment; verify it before relying on it on Linux/macOS.
+
+### 3. Run the Rust workspace tests (verified: 27 passed, 0 failed)
+
+From the repository root:
+
+```powershell
+$env:Path = "$env:USERPROFILE\.cargo\bin;C:\msys64\ucrt64\bin;$env:Path"
+Set-Location engine
+cargo test --workspace
+```
+
+Expected summary: `27 passed; 0 failed` across `engine-ffi` (7), `core` digest (7), `core` transitions (6), `core` wire types (6), and `infra` projection sanitization (1).
+
+What this exercises:
+
+- `build.rs` compiles `engine/native/engine/engine.cpp` with the cc crate using `g++` and links it statically into the Rust tests.
+- FFI layout tests assert the C ABI struct sizes (32/20 bytes) and field offsets, ABI version, invalid-input handling, exhaustive transition parity with a Rust oracle, output zeroing, and parallel calls.
+- The test executables do not require MinGW `libstdc++`/`libgcc` DLLs at runtime.
+- `cargo build --workspace` also succeeded during the engine workstream; the Docker image build compiles the release binary with `g++`/`cmake`/`make`.
+
+Return to the repository root afterwards:
+
+```powershell
+Set-Location ..
+```
+
+### 4. Run the local Docker Compose stack (verified: all 4 services healthy)
+
+From the repository root:
+
+```powershell
+docker compose up -d --build
+docker compose ps
+```
+
+The first image build is slow because it compiles the Rust workspace and the C++ module. When healthy, `docker compose ps` shows `api`, `postgres`, `redis`, and `mongo` as `healthy`, with loopback-only published ports `127.0.0.1:8080`, `5432`, `6379`, and `27017`. The local stack uses PostgreSQL dev trust auth, no secrets, synthetic data only, and a non-root API process (uid 10001); do not expose it publicly.
+
+`docker compose down -v` stops the stack and deletes the synthetic PostgreSQL/MongoDB volumes; use it only when you intend to reset local state. The verification run started from `docker compose down -v` followed by `docker compose up -d --build`, and left the stack running healthy.
+
+### 5. Run the end-to-end tests (verified: 1,470 checks)
+
+With the stack up and healthy, from the repository root:
+
+```powershell
+python engine/tests/e2e.py
+```
+
+Expected final line:
+
+```text
+PASS: 1470 checks passed
+```
+
+The script uses synthetic, uniquely generated IDs and defaults to `http://127.0.0.1:8080`. It can be pointed elsewhere with `FB_BASE_URL` and must match the API's rate limit via `FB_RATE_LIMIT_PER_MINUTE` if you change it from the Compose default `120`. Section 10 temporarily stops and restarts the local `redis` and `mongo` Compose services for resilience checks. Never point this script at a shared or non-local environment.
+
+### API walkthrough (verified locally)
+
+The following synthetic-data PowerShell walkthrough was run against the local stack on 2026-12-29 with a unique run ID. It creates a tenant, factory, asset, and ticket; replays ticket creation; acknowledges the ticket; reads the canonical ticket; and reads the derived MongoDB timeline. Request bodies are strict JSON (unknown fields are rejected with `400 invalid_request`).
+
+```powershell
+$base = 'http://127.0.0.1:8080'
+$run = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds().ToString() + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+
+# 1. Tenant, factory, asset (201 Created each)
+$tenant = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants" -ContentType 'application/json' `
+  -Body (@{ name = "Walkthrough Tenant $run" } | ConvertTo-Json)
+
+$factory = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories" -ContentType 'application/json' `
+  -Body (@{ name = "Walkthrough Factory $run"; timezone = 'Asia/Kolkata'; language = 'en' } | ConvertTo-Json)
+
+$asset = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/assets" -ContentType 'application/json' `
+  -Body (@{ name = "Press $run"; description = 'Synthetic demo asset'; line = 'Press Line 1'; location = 'Bay 2'; criticality = 'high'; qr_code = "QR-$run" } | ConvertTo-Json)
+
+# 2. Create ticket in New, cycle 1 (201 Created)
+$createdAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+$createBody = @{
+  event_id = "walk-$run-create"
+  asset_id = $asset.id
+  actor_id = 'op-1'
+  actor_role = 'operator_reporter'
+  occurred_at = $createdAt
+  source_submission_id = "odk-sub-$run"
+  source_form_version = 'form-v1'
+} | ConvertTo-Json
+$created = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/tickets" `
+  -ContentType 'application/json' -Body $createBody
+
+# 3. Replay the same event_id + payload: HTTP 200, replayed=true, Idempotent-Replay: true
+$replayResponse = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/tickets" `
+  -ContentType 'application/json' -Body $createBody
+$replay = $replayResponse.Content | ConvertFrom-Json
+
+# 4. Acknowledge (200 OK; ticket status Acknowledged, version 2)
+$ackBody = @{
+  event_id = "walk-$run-ack"
+  event_type = 'ticket.acknowledged'
+  actor_id = 'sup-1'
+  actor_role = 'supervisor_technician'
+  occurred_at = [DateTime]::UtcNow.AddSeconds(5).ToString('yyyy-MM-ddTHH:mm:ssZ')
+  expected_status = 'New'
+  expected_cycle_no = 1
+} | ConvertTo-Json
+$acked = Invoke-RestMethod -Method Post -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/tickets/$($created.ticket.id)/transitions" `
+  -ContentType 'application/json' -Body $ackBody
+
+# 5. Read canonical ticket snapshot (PostgreSQL)
+$snapshot = Invoke-RestMethod -Method Get -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/tickets/$($created.ticket.id)"
+
+# 6. Read derived timeline (MongoDB projection; allow a moment for outbox projection)
+Start-Sleep -Milliseconds 1500
+$timeline = Invoke-RestMethod -Method Get -Uri "$base/v1/tenants/$($tenant.id)/factories/$($factory.id)/tickets/$($created.ticket.id)/timeline"
+
+$created | ConvertTo-Json -Depth 8
+"Replay status=$($replayResponse.StatusCode) replayed=$($replay.replayed) Idempotent-Replay=$($replayResponse.Headers['Idempotent-Replay'])"
+$acked.ticket | ConvertTo-Json -Depth 8
+$snapshot | ConvertTo-Json -Depth 8
+$timeline | ConvertTo-Json -Depth 8
+```
+
+Illustrative response shapes from that verified local flow (field names and types match the API; IDs and timestamps are placeholders):
+
+```json
+{
+  "event_id": "walk-example-create",
+  "outcome": "applied",
+  "replayed": false,
+  "ticket": {
+    "id": "00000000-0000-0000-0000-000000000001",
+    "tenant_id": "00000000-0000-0000-0000-000000000002",
+    "factory_id": "00000000-0000-0000-0000-000000000003",
+    "asset_id": "00000000-0000-0000-0000-000000000004",
+    "status": "New",
+    "cycle_no": 1,
+    "version": 1,
+    "created_at": "2026-12-29T14:09:43Z",
+    "updated_at": "2026-12-29T14:09:43Z",
+    "cycles": [
+      {
+        "cycle_no": 1,
+        "opened_at": "2026-12-29T14:09:43Z",
+        "acknowledged_at": null,
+        "resolved_at": null,
+        "verified_at": null,
+        "ended_at": null,
+        "ended_reason": null
+      }
+    ]
+  }
+}
+```
+
+- **Replay:** HTTP `200`, `Idempotent-Replay: true`, body has `"replayed": true` and the same recorded `ticket` snapshot. Same `event_id` with a different payload returns `409 event_id_conflict` with no mutation.
+- **Applied transition:** first apply and replay both return `200`; the envelope is `{event_id, outcome:"applied", replayed, ticket}`. The `ticket` snapshot shows `status`, `cycle_no`, `version`, and all `cycles` with `cycle_no`, `opened_at`, `acknowledged_at`, `resolved_at`, `verified_at`, `ended_at`, `ended_reason`. Rejected transitions on an existing ticket return their recorded error status with `Idempotent-Replay: true` on replay.
+- **Ticket read:** `GET .../tickets/{ticket_id}` returns the bare ticket snapshot (no `outcome`/`replayed` envelope).
+- **Timeline read:** `GET .../tickets/{ticket_id}/timeline` returns `{"ticket_id":"...","derived":true,"events":[...]}`; each event has `event_id`, `tenant_id`, `factory_id`, `ticket_id`, `cycle_no`, `event_type`, `actor_id`, `actor_role`, `occurred_at`, `recorded_at`, `reason`, `source_submission_id`, `source_form_version`, `schema_version`, and `derived: true`. It is derived and may lag briefly after a command; if MongoDB is unavailable it returns `503 dependency_unavailable`.
+- **Errors:** all errors use `{"error":{"code","message","details":{...}}}`. Common codes: `invalid_request` (400), `not_found` (404), `role_not_allowed` (403), `qr_code_conflict` / `event_id_conflict` / `stale_ticket_state` (409), `invalid_transition` (422), `rate_limited` (429 with `Retry-After`), `dependency_unavailable` (503), `internal_error` (500). The full contract is in [docs/architecture.md](docs/architecture.md#engine-service-vertical-slice-implemented-locally-verified-locally).
+
+### Troubleshooting the kit
+
+| Symptom | Cause / fix |
+| --- | --- |
+| `powershell -File ...` blocked by execution policy | Prefix the command with `$env:PSExecutionPolicyPreference = 'Bypass'` as shown above. |
+| `rustc`/`cargo` not found | Prepend `$env:USERPROFILE\.cargo\bin` to `$env:Path` (new shell sessions may not have picked it up after installation). |
+| `g++` not found or wrong toolchain linked | Prepend `C:\msys64\ucrt64\bin` to `$env:Path`; the host Rust target is `x86_64-pc-windows-gnu`. |
+| Compose services not healthy or port bind fails | Confirm Docker Desktop is running and loopback ports `8080`, `5432`, `6379`, `27017` are free; `docker compose ps` shows health; rebuild with `docker compose up -d --build`. |
+| `python tools/check_repo.py` reports an `.env` file | Remove the local `.env` from inside the repo; use shell environment variables instead. |
+| `.env.*`/`target` noise in scans | The checker already skips `.git` and Rust `target` build-output directories. |
+
+### What is not built yet
+
+There is **no** pilot product, production auth/identity layer, ODK form/ingestion, Baserow UI/PM register/config, n8n workflow, WhatsApp/notification outbox/retry, escalation rule, owner report, AI triage, production deployment, or tested backup/restore. Those remain Proposed or To verify (verification register T1–T10 and T17). Do not rely on guessed commands for them. The implemented local slice ends at the Rust API / PostgreSQL / Redis / MongoDB boundary.
+
+## Engine vertical slice (implemented locally)
+
+**Implemented locally as a synthetic-data prototype on localhost; verified locally on 2026-12-29 (see [Local verification record](#local-verification-record-2026-12-29)).** Ownership and no-dual-write rules remain proposed in [ADR 0002](docs/decisions/0002-engine-service.md); full contract and error codes are in [docs/architecture.md](docs/architecture.md#engine-service-vertical-slice-implemented-locally-verified-locally).
+
+- **C++ transition rule module** — implemented and tested. ABI v1, pure functions, fixed-width integers, no STL/alloc/exceptions/RTTI across the boundary, no I/O/clock/IDs. Checks in order: output zeroing → null/ABI/input validation → expected-vs-current state → structural transition → role. Returns `ALLOWED`, `INVALID_INPUT`, `STALE_STATE`, `INVALID_TRANSITION`, or `ROLE_NOT_ALLOWED`, plus next status/cycle/reason on success; 10,012 native checks pass.
+- **Rust core** — implemented and tested. Domain types with exact wire strings (`New`, `Acknowledged`, `Resolved`, `Verified`, `Reopened`; never `Closed`), transition evaluation wrapper, and canonical SHA-256 payload digest (`occurred_at` normalized to UTC RFC 3339, offsets equivalent, `event_id` excluded).
+- **Rust API** — implemented locally. Axum service with `GET /healthz`, `GET /readyz`, `POST /v1/tenants`, `POST /v1/tenants/{tenant_id}/factories`, `POST .../assets`, `POST .../tickets`, `POST .../tickets/{ticket_id}/transitions`, `GET .../tickets/{ticket_id}`, and `GET .../timeline`. Strict JSON validation; transactional replay/conflict handling via PostgreSQL `event_ledger`; Redis fixed-window rate limit and applied-event cache with fail-open; MongoDB timeline worker.
+- **PostgreSQL** — implemented locally. Migration creates scoped tenants/factories/assets, tickets/cycles with composite tenant/factory constraints, append-only `event_ledger` (`event_id` PK, payload digest, recorded result, applied/rejected outcome, rejection code) enforced by DB trigger plus composite cycle FK, and transactional `projection_outbox`.
+- **Redis** — implemented locally as ephemeral only: fixed 60-second window counters (per-tenant scope from `/v1/tenants/{uuid}` paths, else `global`; default 120/minute; Lua `INCR` + first-hit `EXPIRE`) and a digest-checked applied-event cache (default TTL 300s); no locks; fails open on errors.
+- **MongoDB** — implemented locally as a derived, rebuildable `ticket_events` collection fed asynchronously from PostgreSQL `projection_outbox`; per-row isolated worker with `FOR UPDATE SKIP LOCKED`, idempotent `$setOnInsert` upsert by `_id = event_id`, sanitized error categories, and millisecond-precision BSON date timestamps. Never used for transitions, authorization, or idempotency.
+- **Docker Compose** — implemented locally. Local-only synthetic-data stack with PostgreSQL, Redis, MongoDB, and the API; no auth; loopback ports only; dev-only trust authentication; no secrets in the repo.
+
+The slice proves the canonical workflow end to end locally on synthetic data. It is still **not** a pilot system: no auth, UI, ODK/Baserow/n8n/WhatsApp integration, notification outbox, escalation, PM register, reports, or customer data.
+
+## Local verification record (2026-12-29)
+
+This section records what was actually run locally on 2026-12-29 and what was observed. **This is local synthetic prototype verification only**: it is not pilot validation, not independent validation, and does not validate pilot integrations, vendor licences/pricing, production auth/security, hosting, backup/restore, legal/DPDP obligations, or the commercial hypothesis. Referenced by the verification register in [docs/architecture.md](docs/architecture.md#integration-verification-register) and [ADR 0002](docs/decisions/0002-engine-service.md) as `Verified locally`.
+
+Environment:
+
+- Windows with PowerShell; Python 3.9+ (stdlib only).
+- Rust `1.101.0` (GNU toolchain `x86_64-pc-windows-gnu`) and MSYS2 UCRT64 `g++ 16.2.0`.
+- Docker `29.7.2` and Docker Compose `v5.5.0` (Docker Desktop running).
+
+Commands and outcomes:
+
+| Check | Command (repository root unless noted) | Result |
+| --- | --- | --- |
+| C++ engine tests | `$env:PSExecutionPolicyPreference = 'Bypass'; powershell -File engine/native/engine/run_tests.ps1` | PASS — `10012 checks, 0 failure(s)` |
+| Rust workspace tests | From `engine` with `cargo` and MSYS2 UCRT64 `g++` on `PATH`: `cargo test --workspace` | PASS — `27 passed; 0 failed` (`core` 19 = 7 digest + 6 transitions + 6 wire; `engine-ffi` 7; `infra` projection sanitization 1) |
+| Rust workspace build | From `engine`: `cargo build --workspace` (recorded during engine implementation workstream) | PASS |
+| Compose stack | `docker compose down -v` then `docker compose up -d --build`; `docker compose ps` | All 4 services healthy (`api`, `postgres`, `redis`, `mongo`); loopback ports `127.0.0.1:8080/5432/6379/27017`; stack left running healthy |
+| End-to-end tests | `python engine/tests/e2e.py` (stack up) | PASS — `1470 checks passed`, sections 1–12 |
+| Repository check | `python tools/check_repo.py` | PASS — 22/22 required files; 4/4 skill frontmatter; 211 local links checked in 16 Markdown files; env hygiene; 61 text files scanned |
+| API walkthrough | Synthetic PowerShell tenant/factory/asset/ticket create, create replay, acknowledge, ticket GET, timeline GET against the running local stack | PASS — `201`/`200`/`200 Idempotent-Replay: true`, version 2 after acknowledge, derived timeline returned two events after projection delay |
+
+Local e2e coverage (sections 1–12): health/readiness; tenant/factory/asset creation with conflicts and validation; ticket creation, replay, and payload-digest conflict; happy path plus replay of an old acknowledgement; full lifecycle with domain rejections, ledger replay, and multi-cycle history; tenant/factory scoping and 404/400 behavior; PostgreSQL invariants via `psql`; MongoDB timeline projection and idempotency; Redis fixed-window rate limiting; Redis fail-open plus MongoDB outage catch-up and poison outbox-row isolation; concurrent duplicate `event_id` (simultaneous identical creation, identical transition, and distinct legal transitions from the same state); and append-only event ledger trigger plus composite cycle FK proofs.
+
+Image tags observed locally (with registry digests as observed on 2026-12-29; not production pinning):
+
+| Image | Tag | Observed digest |
+| --- | --- | --- |
+| PostgreSQL | `postgres:17-alpine` | `sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325` |
+| Redis | `redis:7-alpine` | `sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe` |
+| MongoDB | `mongo:8.0` | `sha256:409c6c0c62512e19f2b24460e17d5114ed147d555ef4b782d72c902cb816c81c` |
+| Rust builder | `rust:1.101.0-bookworm` | `sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19` |
+| Runtime base | `debian:bookworm-slim` | `sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c` |
+| Built local image | `factoryboy-api` (built from `engine/Dockerfile`, not pushed) | local build only |
+
+Resolved Rust crate versions recorded from `engine/Cargo.lock`: `sqlx 0.9.1` (`runtime-tokio`, `postgres`, `macros`, `migrate`, `uuid`, `chrono`, `json`, `tls-none`), `redis 1.8.6` (`tokio-comp`, `script`; adds `sha1_smol 1.0.1`), `mongodb 3.11.0` (`default-features = false`; `bson-3`, `compat-3-3-0`, `rustls-tls`) with `bson 3.1.0`, `axum 0.8.9`, `tokio 1.55.1`, `tower 0.5.3`, `hyper 1.13.1`, `http 1.6.0`, `serde 1.0.230`, `serde_json 1.0.157`, `chrono 0.4.46`, `uuid 1.30.0`, `tracing 0.1.45`, `tracing-subscriber 0.3.24`; transitive `aws-lc-sys 0.48.0`, `aws-lc-rs 1.20.0`, `ring 0.17.14`.
+
+Local stack facts: Compose sets dev-only PostgreSQL trust authentication (`POSTGRES_HOST_AUTH_METHOD=trust`) and no secrets; all host ports are bound to `127.0.0.1`; the API container runs as non-root uid/gid `10001`; the container healthcheck runs `/app/factoryboy-api healthcheck`. The local API has no production authentication; `actor_id` and `actor_role` are unverified caller claims and role rejections are workflow rules, not security.
+
+## Safety, privacy, and scope limits
+
+- This is a local prototype on synthetic data. It has **no production authentication**; do not expose it publicly or load real customer data.
+- The [Local verification record](#local-verification-record-2026-12-29) is prototype evidence only, not a pilot or independent validation.
+- Never commit secrets, credentials, customer names, phone numbers, production exports, or filled onboarding checklists. Keep local configuration outside the repository.
+- Raw evidence stays in ODK Central (later); PostgreSQL stores source references only. MongoDB stores only derived timeline fields — no raw photos, free-text evidence, phone numbers, or secrets.
+- AI triage is default-off and deferred for the pilot; any future AI output may only advise and never change ticket state automatically.
+- **No silent scope expansion:** sensors/PLCs, ERP, inventory, CCTV, predictive maintenance, AI autopilot, inbound WhatsApp actions, custom reports, and per-client hardware/servers are out of scope unless the docs are explicitly updated and decided.
+- Legal/DPDP review, India-region hosting, retention schedule, DPAs, and vendor pricing remain **To verify** before any real customer data or payment. The docs are not legal advice.
+- Existing vendor/licence/pricing statements are prior research (2026-12-29; source to record), not Verified claims.
+
+## Documentation map
+
+- [AGENTS.md](AGENTS.md) — read order, source-of-truth precedence, guardrails, verification.
+- [docs/README.md](docs/README.md) — full documentation index.
+- [docs/mvp-scope.md](docs/mvp-scope.md) — pilot scope, workflow, roles, evidence, PM, metrics, acceptance scenarios.
+- [docs/architecture.md](docs/architecture.md) — system architecture, ownership, event contract, security, deployment, verification register (T1–T17).
+- [docs/pilot-offer.md](docs/pilot-offer.md) — commercial hypothesis and 14-day plan.
+- [docs/runbook.md](docs/runbook.md) — draft operating procedures.
+- [docs/decisions/0001-stack.md](docs/decisions/0001-stack.md) — proposed pilot stack.
+- [docs/decisions/0002-engine-service.md](docs/decisions/0002-engine-service.md) — proposed engine service and ownership (local slice implementation status noted).
+- [.opencode/README.md](.opencode/README.md) — local skills index.
+- [tools/README.md](tools/README.md) — repository checker details.
 
 ## Documentation conventions
 
-- Use **relative Markdown links** and keep them resolving. Link to another document instead of duplicating a definition.
-- Label the knowledge type: **Verified** (requires an as-of date and a recorded source), **Prior research (source to record)** (un-cited desk research; not yet Verified), **To verify**, **Proposed**, **Draft**, or **Hypothesis**. External facts cited in these docs are prior research as of 2026-12-29, not tests of the selected versions, and are not marked Verified until a primary source is recorded.
-- Proposed means not built or validated. Acceptance scenarios describe intended behaviour, not test results.
-- Never put secrets, credentials, customer data, phone numbers, or personal absolute paths in the repository. Filled onboarding checklists stay outside version control.
-- Use INR (₹), ISO dates, and the canonical ticket terms in the glossary below.
+- Use **relative Markdown links** that resolve; link to definitions instead of duplicating them.
+- Label the knowledge type: **Verified** (requires an as-of date and a recorded source/run), **Verified locally** (local prototype run recorded in this README's [Local verification record](#local-verification-record-2026-12-29), not pilot/independent validation), **Prior research (source to record)**, **To verify**, **Proposed**, **Draft**, or **Hypothesis**. Proposed behaviour is not a claim that it exists or passed.
+- Use INR (₹), ISO dates, and the canonical terms in the glossary below. Ticket statuses, events, and roles must match [docs/mvp-scope.md](docs/mvp-scope.md).
+- Keep India-first, Asia-ready configuration boundaries (timezone, language, shifts/business hours, categories, criticality, SLA/escalation, notifications, currency) intact: changes later should be configuration, not code forks or per-client servers.
 
 ## Glossary
 
-| Term | Meaning in these docs |
+| Term | Meaning |
 | --- | --- |
 | **Tenant / factory** | A paying or pilot customer organization and one plant/site. Isolation is required between tenants and between factories of one tenant. |
-| **Asset** | A critical machine, line, or maintainable item in a factory’s pilot asset list. |
+| **Asset** | A machine, line, or maintainable item in a factory's critical asset list; mapped one-to-one with a reusable-never QR label. |
 | **Ticket** | The durable record of one reported breakdown problem for an asset; it can contain multiple work cycles. |
 | **Cycle** | One attempt to acknowledge and resolve a ticket, numbered from 1. Every cycle must be acknowledged before it can be resolved. |
-| **Verified** | The normal successful end state of a cycle, reached from `Resolved` by an authorized verification action. |
-| **Closed** | Reporting-only label for a ticket whose current cycle is `Verified` with no open cycle. It is **not** an editable ticket status. |
-| **Reopened** | Ticket status that starts a new work cycle after `Still Down`, failed verification, or recurrence; requires fresh acknowledgement. |
-| **Event** | An immutable, uniquely identified fact about a ticket or notification, used for idempotent processing and audit. |
-| **Event ledger** | The Baserow record of processed event IDs and outcomes; the basis for deduplication by stateless orchestration. |
-| **Outbox** | Durable queue of pending notifications, with delivery state, decoupled from ticket transitions. |
+| **Verified** | The normal successful end state of a cycle, reached from `Resolved` by an authorized verification action; also used as a documentation evidence label with an as-of date. |
+| **Closed** | Reporting-only label for a ticket whose current cycle is `Verified` with no open cycle. It is **not** a status. |
+| **Reopened** | Ticket status that starts a new work cycle after Still Down, failed verification, or recurrence; requires fresh acknowledgement. |
+| **Event** | An immutable, uniquely identified (`event_id`) fact about a ticket or notification, used for idempotent processing and audit. |
+| **Event ledger** | The append-only PostgreSQL `event_ledger` of processed event IDs, payload digests, outcomes, and recorded results written by the Rust API; the deduplication authority. |
+| **Idempotent replay** | Resubmitting the same `event_id` with the same payload digest returns the recorded outcome without mutation (`replayed: true` and `Idempotent-Replay: true` in the local API). Same `event_id` with a different payload is `event_id_conflict` (409) with no mutation. |
+| **Projection outbox** | PostgreSQL rows written in the same transaction as applied ticket changes, consumed by the worker to idempotently upsert MongoDB `ticket_events`. Not the notification outbox. |
+| **Outbox** | Durable queue of pending notifications with delivery state (later pilot; not in the engine vertical slice). |
 | **PM** | Preventive maintenance: the pilot’s asset list plus a checklist/register of due, overdue, and completed items, without an automatic recurrence engine. |
+| **Vertical slice** | Narrow local end-to-end implementation of the engine (tenant/factory/asset/ticket creation, transitions, ledger, timeline projection) on synthetic data; implemented and locally verified, not pilot-ready. |
 | **MRR** | Monthly recurring revenue from signed, paid monthly subscriptions. Free pilots, LOIs, setup fees, and pipeline are excluded. |

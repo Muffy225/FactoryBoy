@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/engine-ffi", "crates/core", "crates/infra", "crates/api"]
+resolver = "2"

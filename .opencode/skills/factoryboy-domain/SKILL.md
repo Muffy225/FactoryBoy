@@ -11,7 +11,7 @@ The canonical definitions live in [docs/mvp-scope.md](../../../docs/mvp-scope.md
 
 ## Status and pilot cut
 
-- FactoryBoy is a proposed Factory Maintenance Registry for Indian SMB factories. There is no running product, deployment, pilot customer, or validated integration yet.
+- FactoryBoy is a proposed Factory Maintenance Registry for Indian SMB factories. The pilot product, deployment, pilot customers, and integrations are not built or validated. A local synthetic-data engine vertical slice (C++ transition module, Rust API, PostgreSQL/Redis/MongoDB, Compose, e2e) is implemented and verified locally (2026-12-29; see the [Local verification record](../../../README.md#local-verification-record-2026-12-29)); it is not a pilot system and has no production authentication.
 - The 14-day pilot cut targets ₹30,000 contracted MRR within 14 days with the first month collected by Day 14. The working hypothesis is 3 factories × ₹10,000/month (an alternative mix such as 6 × ₹5,000/month is allowed). Pricing and demand are **unvalidated hypotheses**, not results.
 - AI triage is **default-off and deferred** for the two-week pilot and is not in the launch path.
 - The pilot is one narrow workflow for one factory/site: 10–25 critical assets, one offline QR breakdown form, ticket workflow, one escalation rule, one PM checklist/register, and a short owner summary.
@@ -23,10 +23,10 @@ The canonical definitions live in [docs/mvp-scope.md](../../../docs/mvp-scope.md
 - **Ticket** — the durable record of one reported breakdown problem for an asset. It has a stable `ticket_id` that survives all cycles and reopens.
 - **Cycle** — one attempt to acknowledge and resolve a ticket, numbered from 1 as `cycle_no`. Every cycle needs fresh acknowledgement before it can be resolved.
 - **Event** — an immutable, uniquely identified fact about a ticket or notification, carrying a durable `event_id`, used for idempotent processing and audit.
-- **Report** — the short owner summary assembled from Baserow views/exports: open tickets, ageing, repeat breakdowns, PM overdue/completion, and notification delivery failures.
+- **Report** — the short owner summary (proposed; not built) assembled from Baserow views/exports and engine read models: open tickets, ageing, repeat breakdowns, PM overdue/completion, and notification delivery failures.
 - **PM** — preventive maintenance: the pilot asset list plus a checklist/register of due, overdue, and completed items. No automatic recurrence engine.
 
-## Proposed roles (not implemented)
+## Proposed roles (enforced as caller claims in the local slice only)
 
 | Role | Pilot workflow permissions (proposed) |
 | --- | --- |
@@ -35,7 +35,7 @@ The canonical definitions live in [docs/mvp-scope.md](../../../docs/mvp-scope.md
 | Owner / manager | Verify resolution; reopen after failed verification or recurrence; view reports. |
 | FactoryBoy onboarding lead (internal) | Configure the factory and support the pilot; no silent ticket edits. |
 
-Role mapping, separation of duties, self-verification rules, and whether one person holds several roles are confirmed at onboarding.
+The local engine slice enforces this transition/role matrix for caller-claimed `actor_role` values; there is no production authentication, identity mapping, or ODK/Baserow action interface. Role mapping, separation of duties, self-verification rules, and whether one person holds several roles are confirmed at onboarding.
 
 ## Ticket state machine
 
@@ -64,7 +64,7 @@ Rules to keep straight:
 
 - ODK Central is the raw evidence store: original submissions, photos, form version, timestamps, and submitter/device identifiers as available. It is not automatically immutable, so access and edit rights must be restricted and audited.
 - No silent edits or deletions. A correction is a new ODK submission that references the original `instanceID`/submission, states the reason and corrected values, and records submitter and time. The original stays stored and both are linked.
-- Baserow stores current state and references (`source_submission_id`), not a replacement for raw evidence. Workflow-affecting corrections are new linked events with new `event_id`s.
+- PostgreSQL via the Rust API owns current engine state and source references (`source_submission_id` / source form version), not a replacement for raw evidence. Baserow holds non-engine configuration and read-only engine projections later (not built). Workflow-affecting corrections are new linked events with new `event_id`s.
 - An ODK `instanceID` identifies only one raw submission. It may seed the creation event ID, but later actions (acknowledge, resolve, verify, Still Down, reopen) need their own durable unique event IDs.
 - State-affecting actions go through the event ledger with actor, timestamp, type, ticket/cycle, and outcome. Direct edits to status/cycle fields are not an approved operating path.
 
@@ -89,12 +89,12 @@ Define metrics as in [Report metric definitions](../../../docs/mvp-scope.md#repo
 
 ## India-first configuration
 
-Per-factory settings live in Baserow configuration, not code or environment variables: timezone; language (one configured language per factory in the pilot); shifts/business hours and holidays; categories; criticality; escalation threshold and contacts; notification settings and opt-in; currency (INR default, stored on records); repeat-breakdown lookback; PM settings. The model should accept other Asian locales/timezones/currencies by configuration later, without code changes. Use INR (₹), ISO dates, and the glossary.
+In the proposed pilot, non-engine per-factory settings live in Baserow configuration (not built yet), not code or environment variables: timezone; language (one configured language per factory in the pilot); shifts/business hours and holidays; categories; criticality; escalation threshold and contacts; notification settings and opt-in; currency (INR default, stored on records; the local slice's factory record stores `timezone`, `language`, and `currency` with INR default); repeat-breakdown lookback; PM settings. The model should accept other Asian locales/timezones/currencies by configuration later, without code changes. Use INR (₹), ISO dates, and the glossary.
 
 ## Checklist
 
 - [ ] Terms, statuses, events, roles, and cycle numbering match [docs/mvp-scope.md](../../../docs/mvp-scope.md) and [README.md](../../../README.md#glossary).
-- [ ] Claims use the canonical knowledge labels: **Verified** only with an as-of date and a recorded, traceable source; un-cited desk research is **Prior research (source to record)**; the other labels are **To verify**, **Proposed**, **Draft**, and **Hypothesis**. No product behaviour is claimed as implemented.
+- [ ] Claims use the canonical knowledge labels: **Verified** only with an as-of date and a recorded, traceable source; **Verified locally** only for the recorded local synthetic-data prototype run; un-cited desk research is **Prior research (source to record)**; the other labels are **To verify**, **Proposed**, **Draft**, and **Hypothesis**. No pilot product behaviour is claimed as implemented; only the local engine slice is recorded as implemented and verified locally.
 - [ ] `Closed` appears only as a reporting label; `Verified` is the end state.
 - [ ] No new status, event, metric, role, integration, or scope item without a decision recorded in the docs.
 - [ ] No secrets or customer data; relative links resolve; `python tools/check_repo.py` passes.

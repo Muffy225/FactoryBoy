@@ -1,0 +1,294 @@
+//! Wire and persistence models for the FactoryBoy engine infrastructure.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+
+/// Result of a lifecycle command. `body` never includes the `replayed` field;
+/// the HTTP layer adds it for applied responses. `http_status` is the status
+/// for this response (201 on first creation, 200 on transition and replays).
+#[derive(Debug, Clone)]
+pub struct CommandResponse {
+    /// HTTP status code to return.
+    pub http_status: u16,
+    /// JSON response body without the `replayed` field.
+    pub body: Value,
+    /// True when served from a prior ledger record or the Redis cache.
+    pub replayed: bool,
+}
+
+/// Tenant creation input after HTTP validation.
+#[derive(Debug, Clone)]
+pub struct CreateTenantCommand {
+    /// Trimmed tenant name.
+    pub name: String,
+}
+
+/// Factory creation input after HTTP validation.
+#[derive(Debug, Clone)]
+pub struct CreateFactoryCommand {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Trimmed factory name.
+    pub name: String,
+    /// Per-factory IANA timezone name.
+    pub timezone: String,
+    /// Configured pilot language.
+    pub language: String,
+    /// Normalized uppercase three-letter currency code.
+    pub currency: String,
+}
+
+/// Asset creation input after HTTP validation.
+#[derive(Debug, Clone)]
+pub struct CreateAssetCommand {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Trimmed asset name.
+    pub name: String,
+    /// Optional trimmed description; empty input is normalized to `None`.
+    pub description: Option<String>,
+    /// Trimmed production line name.
+    pub line: String,
+    /// Trimmed physical location.
+    pub location: String,
+    /// Trimmed criticality label.
+    pub criticality: String,
+    /// Trimmed one-to-one QR code mapping within the factory.
+    pub qr_code: String,
+}
+
+/// Ticket creation input after HTTP validation and trimming.
+#[derive(Debug, Clone)]
+pub struct CreateTicketCommand {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Asset the ticket is raised against.
+    pub asset_id: Uuid,
+    /// Durable globally unique event identifier.
+    pub event_id: String,
+    /// Caller-claimed actor identifier.
+    pub actor_id: String,
+    /// Caller-claimed workflow role.
+    pub actor_role: factoryboy_core::ActorRole,
+    /// Normalized UTC event time.
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
+    /// Optional ODK/source submission reference.
+    pub source_submission_id: Option<String>,
+    /// Optional source form version reference.
+    pub source_form_version: Option<String>,
+}
+
+/// Ticket transition input after HTTP validation and trimming.
+#[derive(Debug, Clone)]
+pub struct TransitionCommand {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Ticket being transitioned.
+    pub ticket_id: Uuid,
+    /// Durable globally unique event identifier.
+    pub event_id: String,
+    /// Transition event type (never `ticket.created`).
+    pub event_type: factoryboy_core::EventType,
+    /// Caller-claimed actor identifier.
+    pub actor_id: String,
+    /// Caller-claimed workflow role.
+    pub actor_role: factoryboy_core::ActorRole,
+    /// Normalized UTC event time.
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
+    /// Status the caller expects the ticket to be in.
+    pub expected_status: factoryboy_core::TicketStatus,
+    /// Cycle number the caller expects the ticket to be in.
+    pub expected_cycle_no: u32,
+    /// Reason supplied for `ticket.reopened`; `None` for all other events.
+    pub reason: Option<factoryboy_core::ReopenReason>,
+    /// Optional ODK/source submission reference.
+    pub source_submission_id: Option<String>,
+    /// Optional source form version reference.
+    pub source_form_version: Option<String>,
+}
+
+/// Tenant API representation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TenantRecord {
+    /// Tenant UUID.
+    pub id: Uuid,
+    /// Tenant name.
+    pub name: String,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+}
+
+/// Factory API representation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FactoryRecord {
+    /// Factory UUID.
+    pub id: Uuid,
+    /// Tenant UUID.
+    pub tenant_id: Uuid,
+    /// Factory name.
+    pub name: String,
+    /// IANA timezone name.
+    pub timezone: String,
+    /// Configured language.
+    pub language: String,
+    /// Three-letter currency code.
+    pub currency: String,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+}
+
+/// Asset API representation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AssetRecord {
+    /// Asset UUID.
+    pub id: Uuid,
+    /// Tenant UUID.
+    pub tenant_id: Uuid,
+    /// Factory UUID.
+    pub factory_id: Uuid,
+    /// Asset name.
+    pub name: String,
+    /// Optional asset description.
+    pub description: Option<String>,
+    /// Production line.
+    pub line: String,
+    /// Physical location.
+    pub location: String,
+    /// Criticality label.
+    pub criticality: String,
+    /// One-to-one QR code for this asset in the factory.
+    pub qr_code: String,
+    /// RFC 3339 UTC creation timestamp.
+    pub created_at: String,
+}
+
+/// One lifecycle cycle of a ticket.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CycleSnapshot {
+    /// Cycle number starting at 1.
+    pub cycle_no: i32,
+    /// RFC 3339 UTC cycle opened time.
+    pub opened_at: String,
+    /// RFC 3339 UTC acknowledgement time, if acknowledged.
+    pub acknowledged_at: Option<String>,
+    /// RFC 3339 UTC resolution time, if resolved.
+    pub resolved_at: Option<String>,
+    /// RFC 3339 UTC verification time, if verified.
+    pub verified_at: Option<String>,
+    /// RFC 3339 UTC time this cycle was ended by a reopen/still-down, if any.
+    pub ended_at: Option<String>,
+    /// End reason, if the cycle ended.
+    pub ended_reason: Option<String>,
+}
+
+/// Canonical ticket state snapshot returned by creation, transition, and GET.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TicketSnapshot {
+    /// Ticket UUID.
+    pub id: String,
+    /// Tenant UUID.
+    pub tenant_id: String,
+    /// Factory UUID.
+    pub factory_id: String,
+    /// Asset UUID.
+    pub asset_id: String,
+    /// Current workflow status.
+    pub status: String,
+    /// Current cycle number.
+    pub cycle_no: i32,
+    /// Ticket version, incremented by each applied transition.
+    pub version: i32,
+    /// RFC 3339 UTC creation timestamp (creation event time).
+    pub created_at: String,
+    /// RFC 3339 UTC last applied transition time.
+    pub updated_at: String,
+    /// All cycles in ascending cycle order.
+    pub cycles: Vec<CycleSnapshot>,
+}
+
+/// PostgreSQL transactional outbox payload projected to MongoDB.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OutboxEvent {
+    /// Durable event identifier.
+    pub event_id: String,
+    /// Tenant UUID string.
+    pub tenant_id: String,
+    /// Factory UUID string.
+    pub factory_id: String,
+    /// Ticket UUID string.
+    pub ticket_id: String,
+    /// Resulting cycle number.
+    pub cycle_no: i32,
+    /// Canonical event type.
+    pub event_type: String,
+    /// Actor identifier.
+    pub actor_id: String,
+    /// Actor role.
+    pub actor_role: String,
+    /// RFC 3339 UTC event time.
+    pub occurred_at: String,
+    /// RFC 3339 UTC ledger received time.
+    pub recorded_at: String,
+    /// Normalized reason for cycle-ending events, otherwise `None`.
+    pub reason: Option<String>,
+    /// Optional ODK/source submission reference.
+    pub source_submission_id: Option<String>,
+    /// Optional source form version reference.
+    pub source_form_version: Option<String>,
+    /// Event schema version (1).
+    pub schema_version: i32,
+}
+
+/// Projected timeline event served from MongoDB.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineEvent {
+    /// Durable event identifier (MongoDB `_id`).
+    pub event_id: String,
+    /// Tenant UUID string.
+    pub tenant_id: String,
+    /// Factory UUID string.
+    pub factory_id: String,
+    /// Ticket UUID string.
+    pub ticket_id: String,
+    /// Resulting cycle number.
+    pub cycle_no: i32,
+    /// Canonical event type.
+    pub event_type: String,
+    /// Actor identifier.
+    pub actor_id: String,
+    /// Actor role.
+    pub actor_role: String,
+    /// RFC 3339 UTC event time from BSON DateTime.
+    pub occurred_at: String,
+    /// RFC 3339 UTC recorded time from BSON DateTime.
+    pub recorded_at: String,
+    /// Normalized reason, if any.
+    pub reason: Option<String>,
+    /// Optional source submission reference.
+    pub source_submission_id: Option<String>,
+    /// Optional source form version reference.
+    pub source_form_version: Option<String>,
+    /// Event schema version (1).
+    pub schema_version: i32,
+    /// Always true: this is a derived projection, never canonical.
+    pub derived: bool,
+}
+
+/// Timeline read-model response.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TimelineResponse {
+    /// Ticket UUID string.
+    pub ticket_id: String,
+    /// Always true: the timeline is derived from the ledger/outbox.
+    pub derived: bool,
+    /// Applied events in occurred-at ascending order.
+    pub events: Vec<TimelineEvent>,
+}

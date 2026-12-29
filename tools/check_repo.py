@@ -39,6 +39,7 @@ REQUIRED_FILES = (
     "docs/pilot-offer.md",
     "docs/runbook.md",
     "docs/decisions/0001-stack.md",
+    "docs/decisions/0002-engine-service.md",
     ".opencode/README.md",
     *SKILL_FILES,
     "tools/README.md",
@@ -47,11 +48,14 @@ REQUIRED_FILES = (
 )
 
 # Directories never descended into by the env-file check.
-ENV_SCAN_SKIP_DIRS = {".git"}
+# "target" skips Cargo/Rust build outputs (for example engine/target/).
+ENV_SCAN_SKIP_DIRS = {".git", "target"}
 
-# Directories skipped by the limited secret scan (VCS, virtualenvs, caches, dependencies).
+# Directories skipped by the limited secret scan (VCS, virtualenvs, caches, dependencies, Rust build outputs).
+# "target" skips Cargo/Rust build outputs (for example engine/target/).
 SECRET_SCAN_SKIP_DIRS = {
     ".git",
+    "target",
     ".venv",
     "venv",
     "node_modules",
