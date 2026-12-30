@@ -92,6 +92,10 @@ async fn run_server() -> Result<(), String> {
         mongo.clone(),
         config.projection_poll_ms,
     ));
+    let escalation_worker = tokio::spawn(factoryboy_infra::run_escalation_worker(
+        pg.clone(),
+        config.escalation_poll_ms,
+    ));
 
     let listener = tokio::net::TcpListener::bind(&config.http_addr)
         .await
@@ -107,6 +111,7 @@ async fn run_server() -> Result<(), String> {
         .with_graceful_shutdown(shutdown_signal())
         .await;
     worker.abort();
+    escalation_worker.abort();
     serve_result.map_err(|err| format!("HTTP server error: {err}"))
 }
 

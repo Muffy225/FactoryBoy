@@ -5935,6 +5935,488 @@ def run_suite() -> None:
     )
 
 
+    # ------------------------------------------------------------------ 20
+    section("20. Escalation scheduler")
+
+    admin_token = bootstrap_admin()
+    now20 = datetime.now(timezone.utc).replace(microsecond=0)
+    # Pick a fixed-offset timezone whose local wall clock is around midday so
+    # business-hours math is far from midnight boundaries. Etc/GMT signs are
+    # inverted (Etc/GMT-5 is UTC+5).
+    tz_offset = 12 - now20.hour
+    if tz_offset == 0:
+        tz_name = "UTC"
+    elif tz_offset > 0:
+        tz_name = f"Etc/GMT-{tz_offset}"
+    else:
+        tz_name = f"Etc/GMT+{abs(tz_offset)}"
+    local_now = now20 + timedelta(hours=tz_offset)
+    local_minute = local_now.hour * 60 + local_now.minute
+    local_dow = local_now.isoweekday()
+    local_date_text = local_now.date().strftime("%Y-%m-%d")
+    full_hours = [
+        {"day_of_week": day, "start_minute": 0, "end_minute": 1440}
+        for day in range(1, 8)
+    ]
+    op_t20 = f"{prefix}-t20-op"
+    sup_t20 = f"{prefix}-t20-sup"
+    tag20 = uuid.uuid4().hex[:8]
+
+    def t20_new(label: str):
+        resp = http(
+            "POST",
+            "/v1/tenants",
+            tenant_payload(f"Tenant T20 {label} {rid}"),
+            token=admin_token,
+        )
+        CHECKS.eq(resp.status, 201, f"T20 {label} tenant created")
+        tenant = resp.json["id"]
+        resp = http(
+            "POST",
+            f"/v1/tenants/{tenant}/factories",
+            factory_payload(f"Factory T20 {label} {rid}", timezone=tz_name),
+            token=admin_token,
+        )
+        CHECKS.eq(resp.status, 201, f"T20 {label} factory created")
+        CHECKS.eq(resp.json["timezone"], tz_name, f"T20 {label} factory timezone echo")
+        factory = resp.json["id"]
+        base = f"/v1/tenants/{tenant}/factories/{factory}"
+        resp = http(
+            "POST",
+            f"{base}/assets",
+            asset_payload(f"Asset T20 {label} {rid}", f"qr-t20-{label}-{rid}"),
+            token=admin_token,
+        )
+        CHECKS.eq(resp.status, 201, f"T20 {label} asset created")
+        return tenant, factory, base, resp.json["id"]
+
+    def t20_ticket(label: str, base: str, asset_id: str, opened_at: datetime):
+        event_id = f"{prefix}-t20-{label}"
+        resp = http(
+            "POST",
+            f"{base}/tickets",
+            ticket_payload(
+                event_id,
+                asset_id,
+                "operator_reporter",
+                utc_stamp(opened_at),
+                op_t20,
+            ),
+        )
+        CHECKS.eq(resp.status, 201, f"T20 {label} ticket created")
+        return resp.json["ticket"]["id"], event_id
+
+    def t20_recipient(base: str, dest: str):
+        resp = http(
+            "POST",
+            f"{base}/notifications/recipients",
+            {"purpose": "escalation", "destination": dest, "display_name": f"T20 {dest}"},
+            token=admin_token,
+        )
+        CHECKS.eq(resp.status, 201, f"T20 escalation recipient {dest} created")
+
+    def t20_settings(base: str, threshold: int, enabled: bool = True):
+        resp = http(
+            "PUT",
+            f"{base}/escalation-settings",
+            {"threshold_minutes": threshold, "enabled": enabled},
+            token=admin_token,
+        )
+        CHECKS.eq(
+            resp.status,
+            200,
+            f"T20 settings threshold {threshold} enabled {enabled}",
+        )
+
+    def t20_hours(base: str, entries):
+        resp = http(
+            "PUT",
+            f"{base}/business-hours",
+            {"entries": entries},
+            token=admin_token,
+        )
+        CHECKS.eq(resp.status, 200, "T20 business hours replaced")
+
+    def t20_firings(ticket_id: str) -> int:
+        return int(
+            psql(
+                "SELECT count(*) FROM escalation_firings "
+                f"WHERE ticket_id = '{ticket_id}'"
+            )
+        )
+
+    def t20_esc_rows(ticket_id: str) -> int:
+        return int(
+            psql(
+                "SELECT count(*) FROM notification_outbox "
+                f"WHERE ticket_id = '{ticket_id}' AND purpose = 'escalation'"
+            )
+        )
+
+    def t20_wait(check, label: str, timeout: float = 20.0):
+        deadline = time.time() + timeout
+        last = None
+        while time.time() < deadline:
+            last = check()
+            if last:
+                return last
+            time.sleep(0.25)
+        raise AssertionError(f"T20 {label}: not met within {timeout}s (last={last!r})")
+
+    # A: due escalation fans out to both configured escalation recipients,
+    # is recorded once per cycle across repeated scheduler polls, and is
+    # claimable through the dispatch interface with the firing event id.
+    tenant_a, factory_a, base_a, asset_a = t20_new("A")
+    esc_a1 = f"+9192{tag20}1"
+    esc_a2 = f"+9192{tag20}2"
+    t20_recipient(base_a, esc_a1)
+    t20_recipient(base_a, esc_a2)
+    t20_hours(base_a, full_hours)
+    t20_settings(base_a, 1)
+    ticket_a, create_event_a = t20_ticket(
+        "a", base_a, asset_a, now20 - timedelta(seconds=180)
+    )
+    t20_wait(lambda: t20_firings(ticket_a) == 1, "A firing")
+    firing_a = psql(
+        "SELECT escalation_event_id FROM escalation_firings "
+        f"WHERE ticket_id = '{ticket_a}' AND cycle_no = 1"
+    )
+    CHECKS.eq(len(firing_a), 36, "T20 A firing event id is a UUID")
+
+    resp = http("GET", f"{base_a}/notifications?limit=100", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T20 A notifications status")
+    esc_rows_a = [
+        row for row in resp.json["notifications"] if row["purpose"] == "escalation"
+    ]
+    CHECKS.eq(
+        sorted(row["recipient"] for row in esc_rows_a),
+        sorted([esc_a1, esc_a2]),
+        "T20 A one escalation row per recipients",
+    )
+    for row in esc_rows_a:
+        CHECKS.eq(row["state"], "pending", "T20 A escalation starts pending")
+        CHECKS.eq(row["cycle_no"], 1, "T20 A escalation cycle number")
+        CHECKS.eq(row["ticket_id"], ticket_a, "T20 A escalation ticket id")
+        CHECKS.eq(row["event_id"], firing_a, "T20 A escalation carries firing event id")
+        CHECKS.eq(row["attempt_count"], 0, "T20 A escalation zero attempts")
+        CHECKS.ok(row["next_attempt_at"] is None, "T20 A escalation no next attempt")
+        CHECKS.ok(row["last_error"] is None, "T20 A escalation no error")
+
+    time.sleep(1.5)
+    CHECKS.eq(t20_firings(ticket_a), 1, "T20 A firing remains once across polls")
+    CHECKS.eq(t20_esc_rows(ticket_a), 2, "T20 A escalation rows remain deduplicated")
+
+    resp = http(
+        "POST",
+        f"{base_a}/notifications/claim",
+        {"limit": 100, "lease_seconds": 60},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T20 A claim status")
+    claimed_a = resp.json["claimed"]
+    CHECKS.eq(len(claimed_a), 2, "T20 A claims both escalation rows")
+    CHECKS.eq(
+        sorted(row["recipient"] for row in claimed_a),
+        sorted([esc_a1, esc_a2]),
+        "T20 A claimed escalation recipients",
+    )
+    for row in claimed_a:
+        CHECKS.eq(row["purpose"], "escalation", "T20 A claimed purpose")
+        CHECKS.eq(row["event_id"], firing_a, "T20 A claimed firing event id")
+        CHECKS.eq(row["asset_id"], asset_a, "T20 A claimed asset id")
+        CHECKS.eq(row["state"], "claimed", "T20 A claimed state")
+        CHECKS.eq(row["attempt_count"], 1, "T20 A claimed attempt count")
+        outcome = http(
+            "POST",
+            f"{base_a}/notifications/{row['outbox_id']}/outcome",
+            {"result": "sent"},
+            token=admin_token,
+        )
+        CHECKS.eq(outcome.status, 200, "T20 A escalation outcome sent status")
+        CHECKS.eq(outcome.json["state"], "sent", "T20 A escalation outcome sent state")
+
+    # Database guarantees: one firing per ticket/cycle, and escalation rows
+    # must reference a firing rather than a lifecycle ledger event.
+    dup_fire = psql_expect_error(
+        "INSERT INTO escalation_firings "
+        "(escalation_event_id, tenant_id, factory_id, ticket_id, cycle_no, fired_at) "
+        f"VALUES ('{uuid.uuid4()}', '{tenant_a}', '{factory_a}', '{ticket_a}', 1, now())"
+    )
+    CHECKS.ok(
+        dup_fire.returncode != 0
+        and "escalation_firings_ticket_id_cycle_no_key" in (dup_fire.stderr or ""),
+        "T20 duplicate firing rejected",
+    )
+    bad_source = psql_expect_error(
+        "INSERT INTO notification_outbox "
+        "(outbox_id, event_id, escalation_event_id, purpose, tenant_id, factory_id, "
+        " ticket_id, cycle_no, recipient, created_at, updated_at) VALUES ("
+        f"'{uuid.uuid4()}', NULL, NULL, 'escalation', '{tenant_a}', '{factory_a}', "
+        f"'{ticket_a}', 1, '+910000000000', now(), now())"
+    )
+    CHECKS.ok(
+        bad_source.returncode != 0
+        and "notification_outbox_source_check" in (bad_source.stderr or ""),
+        "T20 escalation row requires a firing reference",
+    )
+    mixed_source = psql_expect_error(
+        "INSERT INTO notification_outbox "
+        "(outbox_id, event_id, escalation_event_id, purpose, tenant_id, factory_id, "
+        " ticket_id, cycle_no, recipient, created_at, updated_at) VALUES ("
+        f"'{uuid.uuid4()}', '{create_event_a}', '{firing_a}', 'escalation', "
+        f"'{tenant_a}', '{factory_a}', '{ticket_a}', 1, '+910000000001', now(), now())"
+    )
+    CHECKS.ok(
+        mixed_source.returncode != 0
+        and "notification_outbox_source_check" in (mixed_source.stderr or ""),
+        "T20 escalation row rejects a mixed source reference",
+    )
+
+    # B: no escalation recipient configured -> one empty-recipient row,
+    # visible but never claimable.
+    _, _, base_b, asset_b = t20_new("B")
+    t20_hours(base_b, full_hours)
+    t20_settings(base_b, 1)
+    ticket_b, _ = t20_ticket("b", base_b, asset_b, now20 - timedelta(seconds=180))
+    t20_wait(lambda: t20_firings(ticket_b) == 1, "B firing")
+    firing_b = psql(
+        "SELECT escalation_event_id FROM escalation_firings "
+        f"WHERE ticket_id = '{ticket_b}'"
+    )
+    resp = http("GET", f"{base_b}/notifications?limit=100", token=admin_token)
+    esc_rows_b = [
+        row for row in resp.json["notifications"] if row["purpose"] == "escalation"
+    ]
+    CHECKS.eq(len(esc_rows_b), 1, "T20 B keeps one unaddressed escalation row")
+    CHECKS.ok(esc_rows_b[0]["recipient"] is None, "T20 B recipient is null")
+    CHECKS.eq(esc_rows_b[0]["state"], "pending", "T20 B unaddressed row pending")
+    CHECKS.eq(esc_rows_b[0]["event_id"], firing_b, "T20 B unaddressed row carries firing id")
+    resp = http(
+        "POST",
+        f"{base_b}/notifications/claim",
+        {"limit": 100, "lease_seconds": 60},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T20 B claim status")
+    CHECKS.eq(resp.json["claimed"], [], "T20 B unaddressed escalation never claimable")
+
+    # C: disabled rule never fires.
+    _, _, base_c, asset_c = t20_new("C")
+    t20_recipient(base_c, f"+9192{tag20}3")
+    t20_hours(base_c, full_hours)
+    t20_settings(base_c, 1, enabled=False)
+    ticket_c, _ = t20_ticket("c", base_c, asset_c, now20 - timedelta(seconds=180))
+    time.sleep(1.5)
+    CHECKS.eq(t20_firings(ticket_c), 0, "T20 C disabled rule does not fire")
+    CHECKS.eq(t20_esc_rows(ticket_c), 0, "T20 C disabled rule enqueues nothing")
+
+    # D: no business hours configured means the rule never fires; adding a
+    # window covering now releases it.
+    _, _, base_d, asset_d = t20_new("D")
+    t20_recipient(base_d, f"+9192{tag20}4")
+    t20_settings(base_d, 1)
+    ticket_d, _ = t20_ticket("d", base_d, asset_d, now20 - timedelta(seconds=180))
+    time.sleep(1.5)
+    CHECKS.eq(t20_firings(ticket_d), 0, "T20 D no business hours never fires")
+    t20_hours(base_d, full_hours)
+    t20_wait(lambda: t20_firings(ticket_d) == 1, "D firing after hours configured")
+
+    # E: a holiday on the factory-local current date suppresses evaluation
+    # until the holiday is removed.
+    _, _, base_e, asset_e = t20_new("E")
+    t20_recipient(base_e, f"+9192{tag20}5")
+    t20_hours(base_e, full_hours)
+    t20_settings(base_e, 1)
+    resp = http(
+        "POST",
+        f"{base_e}/holidays",
+        {"holiday_date": local_date_text, "note": "T20 synthetic holiday"},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T20 E holiday created")
+    ticket_e, _ = t20_ticket("e", base_e, asset_e, now20 - timedelta(seconds=180))
+    time.sleep(1.5)
+    CHECKS.eq(t20_firings(ticket_e), 0, "T20 E holiday suppresses escalation")
+    resp = http("DELETE", f"{base_e}/holidays/{local_date_text}", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T20 E holiday deleted")
+    t20_wait(lambda: t20_firings(ticket_e) == 1, "E firing after holiday removed")
+
+    # F: threshold is enforced; lowering it below elapsed business time
+    # releases the escalation.
+    _, _, base_f, asset_f = t20_new("F")
+    t20_recipient(base_f, f"+9192{tag20}6")
+    t20_hours(base_f, full_hours)
+    t20_settings(base_f, 2)
+    ticket_f, _ = t20_ticket("f", base_f, asset_f, now20 - timedelta(seconds=90))
+    time.sleep(1.5)
+    CHECKS.eq(t20_firings(ticket_f), 0, "T20 F below threshold does not fire")
+    t20_settings(base_f, 1)
+    t20_wait(lambda: t20_firings(ticket_f) == 1, "F firing after threshold lowered")
+
+    # G: "now" must be inside a business-hour window; a window covering
+    # earlier local time does not fire, and a window covering now does.
+    _, _, base_g, asset_g = t20_new("G")
+    t20_recipient(base_g, f"+9192{tag20}7")
+    t20_settings(base_g, 1)
+    closed_hours = [
+        {
+            "day_of_week": day,
+            "start_minute": local_minute - 180,
+            "end_minute": local_minute - 120,
+        }
+        for day in range(1, 8)
+    ]
+    t20_hours(base_g, closed_hours)
+    ticket_g, _ = t20_ticket("g", base_g, asset_g, now20 - timedelta(seconds=180))
+    time.sleep(1.5)
+    CHECKS.eq(t20_firings(ticket_g), 0, "T20 G outside business hours does not fire")
+    open_hours = [
+        {
+            "day_of_week": day,
+            "start_minute": local_minute - 30,
+            "end_minute": local_minute + 30,
+        }
+        for day in range(1, 8)
+    ]
+    t20_hours(base_g, open_hours)
+    t20_wait(lambda: t20_firings(ticket_g) == 1, "G firing inside business hours")
+
+    # H: the threshold is measured in business minutes, not calendar time.
+    # The ticket was opened 6 days ago, but only today's weekday has windows,
+    # so the elapsed business time is just the minutes since local midnight.
+    _, _, base_h, asset_h = t20_new("H")
+    t20_recipient(base_h, f"+9192{tag20}8")
+    t20_hours(
+        base_h,
+        [{"day_of_week": local_dow, "start_minute": 0, "end_minute": 1440}],
+    )
+    t20_settings(base_h, local_minute + 30)
+    ticket_h, _ = t20_ticket("h", base_h, asset_h, now20 - timedelta(days=6))
+    time.sleep(1.5)
+    CHECKS.eq(
+        t20_firings(ticket_h),
+        0,
+        "T20 H non-business days do not count toward threshold",
+    )
+    t20_settings(base_h, max(1, local_minute - 30))
+    t20_wait(lambda: t20_firings(ticket_h) == 1, "H firing once business minutes reach threshold")
+
+    # I: acknowledging a cycle suppresses a pending escalation and prevents
+    # any later firing for that already-acknowledged cycle.
+    tenant_i, factory_i, base_i, asset_i = t20_new("I")
+    t20_recipient(base_i, f"+9192{tag20}9")
+    t20_hours(base_i, full_hours)
+    t20_settings(base_i, 1)
+    ticket_i, _ = t20_ticket("i", base_i, asset_i, now20 - timedelta(seconds=180))
+    t20_wait(lambda: t20_firings(ticket_i) == 1, "I firing before ack")
+    ack_time = datetime.now(timezone.utc).replace(microsecond=0)
+    resp = post_transition(
+        tenant_i,
+        factory_i,
+        ticket_i,
+        trans_payload(
+            f"{prefix}-t20-i-ack",
+            "ticket.acknowledged",
+            "supervisor_technician",
+            "New",
+            1,
+            utc_stamp(ack_time),
+            sup_t20,
+        ),
+    )
+    CHECKS.eq(resp.status, 200, "T20 I ticket acknowledged")
+    resp = http("GET", f"{base_i}/notifications?state=blocked&limit=100", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T20 I blocked notifications status")
+    blocked_i = [
+        row for row in resp.json["notifications"] if row["purpose"] == "escalation"
+    ]
+    CHECKS.eq(len(blocked_i), 1, "T20 I pending escalation becomes blocked")
+    CHECKS.eq(blocked_i[0]["state"], "blocked", "T20 I blocked state visible")
+    CHECKS.eq(blocked_i[0]["ticket_id"], ticket_i, "T20 I blocked row ticket id")
+    resp = http(
+        "POST",
+        f"{base_i}/notifications/claim",
+        {"limit": 100, "lease_seconds": 60},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T20 I claim status")
+    CHECKS.eq(resp.json["claimed"], [], "T20 I blocked escalation never claimable")
+    time.sleep(1.5)
+    CHECKS.eq(t20_firings(ticket_i), 1, "T20 I acknowledged cycle does not refire")
+    resp = http("GET", f"{base_i}/notifications?limit=100", token=admin_token)
+    esc_rows_i = [
+        row for row in resp.json["notifications"] if row["purpose"] == "escalation"
+    ]
+    CHECKS.eq(len(esc_rows_i), 1, "T20 I only the suppressed escalation row exists")
+
+    # J: a new cycle re-arms escalation exactly once; an older acknowledged
+    # cycle never fires. Configure escalation only after cycle 2 opens so
+    # only the current unacknowledged cycle is eligible.
+    tenant_j, factory_j, base_j, asset_j = t20_new("J")
+    t20_recipient(base_j, f"+9192{tag20}a")
+    t20_hours(base_j, full_hours)
+    ticket_j, _ = t20_ticket("j", base_j, asset_j, now20 - timedelta(seconds=300))
+    resp = post_transition(
+        tenant_j,
+        factory_j,
+        ticket_j,
+        trans_payload(
+            f"{prefix}-t20-j-ack",
+            "ticket.acknowledged",
+            "supervisor_technician",
+            "New",
+            1,
+            utc_stamp(now20 - timedelta(seconds=290)),
+            sup_t20,
+        ),
+    )
+    CHECKS.eq(resp.status, 200, "T20 J cycle 1 acknowledged")
+    resp = post_transition(
+        tenant_j,
+        factory_j,
+        ticket_j,
+        trans_payload(
+            f"{prefix}-t20-j-res",
+            "ticket.resolved",
+            "supervisor_technician",
+            "Acknowledged",
+            1,
+            utc_stamp(now20 - timedelta(seconds=280)),
+            sup_t20,
+        ),
+    )
+    CHECKS.eq(resp.status, 200, "T20 J cycle 1 resolved")
+    resp = post_transition(
+        tenant_j,
+        factory_j,
+        ticket_j,
+        trans_payload(
+            f"{prefix}-t20-j-still",
+            "ticket.still_down",
+            "operator_reporter",
+            "Resolved",
+            1,
+            utc_stamp(now20 - timedelta(seconds=270)),
+            op_t20,
+        ),
+    )
+    CHECKS.eq(resp.status, 200, "T20 J cycle 2 opened")
+    t20_settings(base_j, 1)
+    t20_wait(lambda: t20_firings(ticket_j) == 1, "J cycle 2 firing")
+    CHECKS.eq(
+        psql(f"SELECT string_agg(cycle_no::text, ',') FROM escalation_firings WHERE ticket_id = '{ticket_j}'"),
+        "2",
+        "T20 J escalates only the new unacknowledged cycle",
+    )
+    resp = http("GET", f"{base_j}/notifications?limit=100", token=admin_token)
+    esc_rows_j = [
+        row for row in resp.json["notifications"] if row["purpose"] == "escalation"
+    ]
+    CHECKS.eq(len(esc_rows_j), 1, "T20 J one escalation row for cycle 2")
+    CHECKS.eq(esc_rows_j[0]["cycle_no"], 2, "T20 J escalation row cycle number")
+    CHECKS.eq(esc_rows_j[0]["recipient"], f"+9192{tag20}a", "T20 J escalation recipient")
+
+
 def main() -> int:
     try:
         run_suite()

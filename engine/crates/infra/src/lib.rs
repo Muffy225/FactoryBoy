@@ -5,6 +5,7 @@
 mod auth_store;
 mod db;
 pub mod error;
+mod escalation;
 pub mod models;
 mod mongo_store;
 mod projection;
@@ -34,6 +35,7 @@ pub use models::{
     TicketListPage, TicketSnapshot, TicketSummary, TimelineEvent, TimelineResponse,
     TransitionCommand, UpsertEscalationSettingsCommand,
 };
+pub use escalation::{evaluate_escalations, run_escalation_worker};
 pub use mongo_store::MongoStore;
 pub use projection::{project_pending, run_projection_worker};
 pub use redis_store::{CachedEventResult, RateLimitDecision, RedisStore};

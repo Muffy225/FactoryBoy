@@ -25,7 +25,7 @@ Recipients (`ticket.new`, `ticket.reopened`, `escalation` purposes), the per-fac
 
 ### 3. Escalation trigger: engine-internal scheduler worker
 
-A background worker inside the Rust API periodically evaluates the single escalation rule (unacknowledged current cycles past the configured threshold, during configured business hours in the factory's timezone, excluding holidays) and enqueues escalation notifications transactionally. This assumes the **single-instance pilot deployment**; a multi-instance deployment would need external coordination or a leader election, which is out of pilot scope and documented as such. **The scheduler is not built yet; its evaluation semantics and enqueue dedupe are To verify when implemented.**
+A background worker inside the Rust API periodically evaluates the single escalation rule (unacknowledged current cycles past the configured threshold, during configured business hours in the factory's timezone, excluding holidays) and enqueues escalation notifications transactionally. This assumes the **single-instance pilot deployment**; a multi-instance deployment would need external coordination or a leader election, which is out of pilot scope and documented as such. **Implemented and verified locally (2026-12-30):** migration `202612300005_escalation_scheduler.sql` adds `escalation_firings` (one row per ticket and cycle, `UNIQUE (ticket_id, cycle_no)`) and lets `notification_outbox` carry escalation rows referencing a firing instead of a ledger event; the worker (`engine/crates/infra/src/escalation.rs`) evaluates eligible cycles in SQL using the factory timezone (`pg_timezone_names`), business-hour windows, holidays, and business-minutes elapsed since the cycle opened, then records the firing and enqueues one outbox row per active `escalation` recipient (or one empty-recipient row) in a single transaction. Acknowledging a cycle marks its queued but unclaimed escalation rows `blocked`, and the claim endpoint excludes escalation rows whose cycle is no longer unacknowledged. The 60-second poll default is configured by `FB_ESCALATION_POLL_MS` (500 ms in Compose for e2e); multi-instance coordination, the real deployment clock/timezone operations, and provider-side delivery remain **To verify** (T5–T7).
 
 ### 4. Pilot authentication: hardened bearer tokens
 
@@ -33,7 +33,7 @@ The pilot uses the existing token model, hardened: TLS terminated at a reverse p
 
 ## Consequences
 
-- The engine's API surface grows by configuration endpoints (recipients, escalation settings, business hours, holidays) and, later, dispatch claim/outcome endpoints; each needs the same strict validation, scoping, and e2e coverage as existing endpoints.
+- The engine's API surface grows by configuration endpoints (recipients, escalation settings, business hours, holidays) and the dispatch claim/outcome endpoints; each needs the same strict validation, scoping, and e2e coverage as existing endpoints.
 - Recipient destinations are phone numbers in production: personal data. Local runs use synthetic values only; DPDP consent/retention handling for real numbers remains **To verify** before any real customer data.
 - Baserow's role is unchanged for the PM register and reports; after the pilot, moving notification/escalation config to Baserow would be a new decision with a migration path.
 - The escalation scheduler makes the API process responsible for time-based behaviour; its correctness depends on factory timezone, business-hours, and holiday data being configured correctly at onboarding.
@@ -42,6 +42,6 @@ The pilot uses the existing token model, hardened: TLS terminated at a reverse p
 ## Validation items
 
 - ~~Claim/outcome endpoint contract, lease expiry, and retry semantics~~ — **Verified locally (2026-12-30)** in the root README's [Local verification record](../../README.md#local-verification-record-2026-12-29); the n8n dispatcher workflow and WhatsApp path remain **To verify** (T5–T7).
-- Escalation scheduler evaluation (threshold, business hours, holidays, once-per-cycle dedupe): **To verify** when built.
+- Escalation scheduler evaluation (threshold, business hours in the factory timezone, holidays, once-per-cycle dedupe, acknowledgement suppression): **Verified locally (2026-12-30)** in the root README's [Local verification record](../../README.md#local-verification-record-2026-12-29); multi-instance coordination remains out of pilot scope and **To verify** if needed, and provider-side WhatsApp delivery remains **To verify** (T5–T7).
 - Pilot auth hardening (TLS, disabled bootstrap, per-actor issuance, rotation) on the target deployment: **To verify**.
 - Configuration foundation (tables, admin API, recipient resolution at enqueue): **Verified locally (2026-12-30)** in the root README's [Local verification record](../../README.md#local-verification-record-2026-12-29).

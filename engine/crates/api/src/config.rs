@@ -16,6 +16,8 @@ pub const DEFAULT_RATE_LIMIT_PER_MINUTE: u64 = 120;
 pub const DEFAULT_EVENT_CACHE_TTL_SECONDS: u64 = 300;
 /// Default projection worker poll interval.
 pub const DEFAULT_PROJECTION_POLL_MS: u64 = 500;
+/// Default escalation scheduler poll interval (single-instance pilot worker).
+pub const DEFAULT_ESCALATION_POLL_MS: u64 = 5000;
 
 /// Parsed runtime configuration.
 #[derive(Debug, Clone)]
@@ -36,6 +38,8 @@ pub struct Config {
     pub event_cache_ttl_seconds: u64,
     /// Projection worker polling interval in milliseconds.
     pub projection_poll_ms: u64,
+    /// Escalation scheduler polling interval in milliseconds.
+    pub escalation_poll_ms: u64,
     /// Optional local bootstrap secret for the one-time admin provisioning
     /// endpoint. Unset disables bootstrap; values must be at least 16 chars.
     pub bootstrap_token: Option<String>,
@@ -95,6 +99,7 @@ impl Config {
                 DEFAULT_EVENT_CACHE_TTL_SECONDS,
             )?,
             projection_poll_ms: positive_u64("FB_PROJECTION_POLL_MS", DEFAULT_PROJECTION_POLL_MS)?,
+            escalation_poll_ms: positive_u64("FB_ESCALATION_POLL_MS", DEFAULT_ESCALATION_POLL_MS)?,
             bootstrap_token,
         })
     }
@@ -111,6 +116,7 @@ impl Default for Config {
             rate_limit_per_minute: DEFAULT_RATE_LIMIT_PER_MINUTE,
             event_cache_ttl_seconds: DEFAULT_EVENT_CACHE_TTL_SECONDS,
             projection_poll_ms: DEFAULT_PROJECTION_POLL_MS,
+            escalation_poll_ms: DEFAULT_ESCALATION_POLL_MS,
             bootstrap_token: None,
         }
     }

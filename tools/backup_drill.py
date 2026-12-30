@@ -54,6 +54,7 @@ TABLES = (
     "projection_outbox",
     "notification_outbox",
     "notification_recipients",
+    "escalation_firings",
     "escalation_settings",
     "business_hours",
     "factory_holidays",

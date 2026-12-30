@@ -789,6 +789,23 @@ impl EngineStore {
                             cmd.occurred_at,
                         )
                         .await?;
+                        // Acknowledging the cycle suppresses any escalation
+                        // that was queued but not yet claimed; a claimed lease
+                        // is already in flight and is left to its dispatcher.
+                        sqlx::query(
+                            "UPDATE notification_outbox \
+                             SET state = 'blocked', updated_at = $4 \
+                             WHERE ticket_id = $1 AND cycle_no = $2 \
+                               AND purpose = 'escalation' \
+                               AND state IN ('pending', 'retry_scheduled')",
+                        )
+                        .bind(ticket.id)
+                        .bind(current_cycle)
+                        .bind(cmd.occurred_at)
+                        .bind(received_at)
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(|err| map_sqlx_error("suppress pending escalations", err))?;
                     }
                     EventType::Resolved => {
                         update_cycle_field(
@@ -1308,7 +1325,8 @@ impl EngineStore {
         let before_id = query.before.map(|cursor| cursor.id);
 
         let rows = sqlx::query_as::<_, NotificationOutboxRow>(
-            "SELECT outbox_id, event_id, purpose, tenant_id, factory_id, ticket_id, cycle_no, \
+            "SELECT outbox_id, COALESCE(event_id, escalation_event_id::text) AS event_id, \
+                    purpose, tenant_id, factory_id, ticket_id, cycle_no, \
                     recipient, state, attempt_count, next_attempt_at, last_error, \
                     created_at, updated_at \
              FROM notification_outbox \
@@ -1688,6 +1706,21 @@ impl EngineStore {
                        (c.state = 'pending' AND (c.next_attempt_at IS NULL OR c.next_attempt_at <= $4::timestamptz)) \
                        OR (c.state IN ('retry_scheduled', 'claimed') AND c.next_attempt_at <= $4::timestamptz) \
                    ) \
+                   AND ( \
+                       c.purpose <> 'escalation' \
+                       OR EXISTS ( \
+                           SELECT 1 FROM tickets et \
+                           JOIN ticket_cycles etc \
+                             ON etc.ticket_id = et.id AND etc.cycle_no = c.cycle_no \
+                           WHERE et.tenant_id = c.tenant_id \
+                             AND et.factory_id = c.factory_id \
+                             AND et.id = c.ticket_id \
+                             AND et.status IN ('New', 'Reopened') \
+                             AND et.cycle_no = c.cycle_no \
+                             AND etc.acknowledged_at IS NULL \
+                             AND etc.ended_at IS NULL \
+                       ) \
+                   ) \
                  ORDER BY c.created_at ASC, c.outbox_id ASC \
                  LIMIT $5 \
                  FOR UPDATE SKIP LOCKED \
@@ -1699,7 +1732,9 @@ impl EngineStore {
                      updated_at = $4::timestamptz \
                  FROM eligible \
                  WHERE o.outbox_id = eligible.outbox_id \
-                 RETURNING o.outbox_id, o.event_id, o.purpose, o.tenant_id, o.factory_id, \
+                 RETURNING o.outbox_id, \
+                           COALESCE(o.event_id, o.escalation_event_id::text) AS event_id, \
+                           o.purpose, o.tenant_id, o.factory_id, \
                            o.ticket_id, o.cycle_no, o.recipient, o.state, o.attempt_count, \
                            o.next_attempt_at, o.last_error, o.created_at, o.updated_at \
              ) \
@@ -1771,7 +1806,8 @@ impl EngineStore {
                  last_error = $8, \
                  updated_at = $4::timestamptz \
              WHERE tenant_id = $1 AND factory_id = $2 AND outbox_id = $3 AND state = 'claimed' \
-             RETURNING outbox_id, event_id, purpose, tenant_id, factory_id, ticket_id, cycle_no, \
+             RETURNING outbox_id, COALESCE(event_id, escalation_event_id::text) AS event_id, \
+                       purpose, tenant_id, factory_id, ticket_id, cycle_no, \
                        recipient, state, attempt_count, next_attempt_at, last_error, \
                        created_at, updated_at",
         )
