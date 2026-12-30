@@ -25,9 +25,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::dto::{
-    encode_ticket_cursor, resolve_lifecycle_role, BootstrapBody, CreateActorBody, CreateAssetBody,
-    CreateFactoryBody, CreateTenantBody, CreateTicketBody, ListTicketsParams, MembershipBody,
-    TransitionBody,
+    encode_cursor, resolve_lifecycle_role, AssetByQrParams, BootstrapBody, CreateActorBody,
+    CreateAssetBody, CreateFactoryBody, CreateTenantBody, CreateTicketBody, ListAssetsParams,
+    ListFactoriesParams, ListTenantsParams, ListTicketsParams, MembershipBody, TransitionBody,
 };
 
 /// Shared application state: the infrastructure store and local bootstrap secret.
@@ -389,6 +389,113 @@ async fn create_asset(
     Ok((StatusCode::CREATED, Json(record)))
 }
 
+async fn list_tenants(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiQuery(params): ApiQuery<ListTenantsParams>,
+) -> Result<Json<Value>, HttpError> {
+    require_admin(&actor)?;
+    let query = params.into_query()?;
+    let page = state.store.list_tenants(query).await?;
+    let next_cursor = page.next_before.as_ref().map(encode_cursor);
+    Ok(Json(json!({
+        "tenants": page.tenants,
+        "next_cursor": next_cursor
+    })))
+}
+
+async fn get_tenant(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath(tenant_id): ApiPath<Uuid>,
+) -> Result<Json<TenantRecord>, HttpError> {
+    require_admin(&actor)?;
+    let record = state.store.get_tenant(tenant_id).await?;
+    Ok(Json(record))
+}
+
+async fn list_factories(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath(tenant_id): ApiPath<Uuid>,
+    ApiQuery(params): ApiQuery<ListFactoriesParams>,
+) -> Result<Json<Value>, HttpError> {
+    require_admin(&actor)?;
+    if !state.store.tenant_exists(tenant_id).await? {
+        return Err(HttpError(ApiError::not_found("tenant not found")));
+    }
+    let query = params.into_query(tenant_id)?;
+    let page = state.store.list_factories(query).await?;
+    let next_cursor = page.next_before.as_ref().map(encode_cursor);
+    Ok(Json(json!({
+        "factories": page.factories,
+        "next_cursor": next_cursor
+    })))
+}
+
+async fn get_factory(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+) -> Result<Json<FactoryRecord>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let record = state.store.get_factory(tenant_id, factory_id).await?;
+    Ok(Json(record))
+}
+
+async fn list_assets(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiQuery(params): ApiQuery<ListAssetsParams>,
+) -> Result<Json<Value>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let query = params.into_query(tenant_id, factory_id)?;
+    let page = state.store.list_assets(query).await?;
+    let next_cursor = page.next_before.as_ref().map(encode_cursor);
+    Ok(Json(json!({
+        "assets": page.assets,
+        "next_cursor": next_cursor
+    })))
+}
+
+async fn get_asset(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id, asset_id)): ApiPath<(Uuid, Uuid, Uuid)>,
+) -> Result<Json<AssetRecord>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let record = state.store.get_asset(tenant_id, factory_id, asset_id).await?;
+    Ok(Json(record))
+}
+
+async fn get_asset_by_qr(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiQuery(params): ApiQuery<AssetByQrParams>,
+) -> Result<Json<AssetRecord>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let qr_code = params.into_qr_code()?;
+    let record = state
+        .store
+        .get_asset_by_qr(tenant_id, factory_id, &qr_code)
+        .await?;
+    Ok(Json(record))
+}
+
 async fn create_ticket(
     State(state): State<AppState>,
     AuthActor(actor): AuthActor,
@@ -455,7 +562,7 @@ async fn list_tickets(
     require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
     let query = params.into_query(tenant_id, factory_id)?;
     let page = state.store.list_tickets(query).await?;
-    let next_cursor = page.next_before.as_ref().map(encode_ticket_cursor);
+    let next_cursor = page.next_before.as_ref().map(encode_cursor);
     Ok(Json(json!({
         "tickets": page.tickets,
         "next_cursor": next_cursor
@@ -587,8 +694,16 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/actors/{actor_id}/memberships",
             get(list_memberships_handler),
         )
-        .route("/v1/tenants", post(create_tenant))
-        .route("/v1/tenants/{tenant_id}/factories", post(create_factory))
+        .route("/v1/tenants", get(list_tenants).post(create_tenant))
+        .route("/v1/tenants/{tenant_id}", get(get_tenant))
+        .route(
+            "/v1/tenants/{tenant_id}/factories",
+            get(list_factories).post(create_factory),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}",
+            get(get_factory),
+        )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/memberships",
             post(assign_membership_handler),
@@ -599,7 +714,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/assets",
-            post(create_asset),
+            get(list_assets).post(create_asset),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/assets/by-qr",
+            get(get_asset_by_qr),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/assets/{asset_id}",
+            get(get_asset),
         )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/tickets",

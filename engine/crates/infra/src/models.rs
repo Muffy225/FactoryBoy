@@ -214,12 +214,12 @@ pub struct TicketSnapshot {
     pub cycles: Vec<CycleSnapshot>,
 }
 
-/// Keyset position for the ticket list endpoint (`created_at DESC, id DESC`).
+/// Keyset position for list endpoints (`created_at DESC, id DESC`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TicketCursor {
-    /// Creation event time of the last row of the previous page.
+pub struct ListCursor {
+    /// Creation timestamp of the last row of the previous page.
     pub created_at: chrono::DateTime<chrono::Utc>,
-    /// Ticket UUID of the last row of the previous page.
+    /// UUID of the last row of the previous page.
     pub id: Uuid,
 }
 
@@ -237,7 +237,7 @@ pub struct ListTicketsQuery {
     /// Page size, 1..=100 (validated by the HTTP layer).
     pub limit: u32,
     /// Exclusive keyset position; rows at or after the cursor are excluded.
-    pub before: Option<TicketCursor>,
+    pub before: Option<ListCursor>,
 }
 
 /// Ticket summary returned by the list endpoint (no cycle history).
@@ -269,7 +269,67 @@ pub struct TicketListPage {
     /// Tickets ordered by `created_at DESC, id DESC`.
     pub tickets: Vec<TicketSummary>,
     /// Cursor for the next page; `None` when this page is the last.
-    pub next_before: Option<TicketCursor>,
+    pub next_before: Option<ListCursor>,
+}
+
+/// Query input for listing tenants.
+#[derive(Debug, Clone)]
+pub struct ListTenantsQuery {
+    /// Page size, 1..=100 (validated by the HTTP layer).
+    pub limit: u32,
+    /// Exclusive keyset position; rows at or after the cursor are excluded.
+    pub before: Option<ListCursor>,
+}
+
+/// One page of tenants plus the keyset position of the next page, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantListPage {
+    /// Tenants ordered by `created_at DESC, id DESC`.
+    pub tenants: Vec<TenantRecord>,
+    /// Cursor for the next page; `None` when this page is the last.
+    pub next_before: Option<ListCursor>,
+}
+
+/// Query input for listing factories in one tenant.
+#[derive(Debug, Clone)]
+pub struct ListFactoriesQuery {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Page size, 1..=100 (validated by the HTTP layer).
+    pub limit: u32,
+    /// Exclusive keyset position; rows at or after the cursor are excluded.
+    pub before: Option<ListCursor>,
+}
+
+/// One page of factories plus the keyset position of the next page, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactoryListPage {
+    /// Factories ordered by `created_at DESC, id DESC`.
+    pub factories: Vec<FactoryRecord>,
+    /// Cursor for the next page; `None` when this page is the last.
+    pub next_before: Option<ListCursor>,
+}
+
+/// Query input for listing assets in one factory.
+#[derive(Debug, Clone)]
+pub struct ListAssetsQuery {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Page size, 1..=100 (validated by the HTTP layer).
+    pub limit: u32,
+    /// Exclusive keyset position; rows at or after the cursor are excluded.
+    pub before: Option<ListCursor>,
+}
+
+/// One page of assets plus the keyset position of the next page, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetListPage {
+    /// Assets ordered by `created_at DESC, id DESC`.
+    pub assets: Vec<AssetRecord>,
+    /// Cursor for the next page; `None` when this page is the last.
+    pub next_before: Option<ListCursor>,
 }
 
 /// PostgreSQL transactional outbox payload projected to MongoDB.

@@ -8,19 +8,20 @@ use chrono::{DateTime, Utc};
 use factoryboy_core::{ActorRole, EventType, ReopenReason, TicketStatus};
 use factoryboy_infra::{
     ApiError, CreateAssetCommand, CreateFactoryCommand, CreateTenantCommand,
-    CreateTicketCommand, ListTicketsQuery, TicketCursor, TransitionCommand,
+    CreateTicketCommand, ListAssetsQuery, ListCursor, ListFactoriesQuery, ListTenantsQuery,
+    ListTicketsQuery, TransitionCommand,
 };
 use serde::Deserialize;
 use uuid::Uuid;
 
 const MAX_NAME_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 500;
-/// Default page size for `GET .../tickets`.
-pub const DEFAULT_TICKET_LIST_LIMIT: u32 = 50;
-/// Minimum page size for `GET .../tickets`.
-pub const MIN_TICKET_LIST_LIMIT: u32 = 1;
-/// Maximum page size for `GET .../tickets`.
-pub const MAX_TICKET_LIST_LIMIT: u32 = 100;
+/// Default page size for list endpoints.
+pub const DEFAULT_LIST_LIMIT: u32 = 50;
+/// Minimum page size for list endpoints.
+pub const MIN_LIST_LIMIT: u32 = 1;
+/// Maximum page size for list endpoints.
+pub const MAX_LIST_LIMIT: u32 = 100;
 
 fn trim_non_empty(raw: &str, field: &str, max_chars: usize) -> Result<String, ApiError> {
     let trimmed = raw.trim();
@@ -391,28 +392,8 @@ impl ListTicketsParams {
                     .map_err(|_| ApiError::invalid_request("asset_id must be a UUID"))?,
             ),
         };
-        let limit = match self.limit {
-            None => DEFAULT_TICKET_LIST_LIMIT,
-            Some(raw) => {
-                let parsed: u64 = raw.parse().map_err(|_| {
-                    ApiError::invalid_request(format!(
-                        "limit must be an integer between {MIN_TICKET_LIST_LIMIT} and {MAX_TICKET_LIST_LIMIT}"
-                    ))
-                })?;
-                if parsed < u64::from(MIN_TICKET_LIST_LIMIT)
-                    || parsed > u64::from(MAX_TICKET_LIST_LIMIT)
-                {
-                    return Err(ApiError::invalid_request(format!(
-                        "limit must be an integer between {MIN_TICKET_LIST_LIMIT} and {MAX_TICKET_LIST_LIMIT}"
-                    )));
-                }
-                parsed as u32
-            }
-        };
-        let before = match self.cursor {
-            None => None,
-            Some(raw) => Some(parse_ticket_cursor(&raw)?),
-        };
+        let limit = parse_list_limit(self.limit)?;
+        let before = parse_list_cursor(self.cursor)?;
         Ok(ListTicketsQuery {
             tenant_id,
             factory_id,
@@ -424,12 +405,38 @@ impl ListTicketsParams {
     }
 }
 
+fn parse_list_limit(raw: Option<String>) -> Result<u32, ApiError> {
+    match raw {
+        None => Ok(DEFAULT_LIST_LIMIT),
+        Some(raw) => {
+            let parsed: u64 = raw.parse().map_err(|_| {
+                ApiError::invalid_request(format!(
+                    "limit must be an integer between {MIN_LIST_LIMIT} and {MAX_LIST_LIMIT}"
+                ))
+            })?;
+            if parsed < u64::from(MIN_LIST_LIMIT) || parsed > u64::from(MAX_LIST_LIMIT) {
+                return Err(ApiError::invalid_request(format!(
+                    "limit must be an integer between {MIN_LIST_LIMIT} and {MAX_LIST_LIMIT}"
+                )));
+            }
+            Ok(parsed as u32)
+        }
+    }
+}
+
+fn parse_list_cursor(raw: Option<String>) -> Result<Option<ListCursor>, ApiError> {
+    match raw {
+        None => Ok(None),
+        Some(raw) => Ok(Some(parse_cursor(&raw)?)),
+    }
+}
+
 /// Encodes a keyset cursor as an opaque URL-safe token.
-pub fn encode_ticket_cursor(cursor: &TicketCursor) -> String {
+pub fn encode_cursor(cursor: &ListCursor) -> String {
     format!("v1.{}.{}", cursor.created_at.timestamp_micros(), cursor.id)
 }
 
-fn parse_ticket_cursor(raw: &str) -> Result<TicketCursor, ApiError> {
+fn parse_cursor(raw: &str) -> Result<ListCursor, ApiError> {
     let invalid = || ApiError::invalid_request("cursor is invalid");
     let mut parts = raw.split('.');
     let (Some(version), Some(micros), Some(id), None) = (
@@ -446,7 +453,101 @@ fn parse_ticket_cursor(raw: &str) -> Result<TicketCursor, ApiError> {
     let micros: i64 = micros.parse().map_err(|_| invalid())?;
     let created_at = DateTime::<Utc>::from_timestamp_micros(micros).ok_or_else(invalid)?;
     let id = Uuid::parse_str(id).map_err(|_| invalid())?;
-    Ok(TicketCursor { created_at, id })
+    Ok(ListCursor { created_at, id })
+}
+
+/// Query parameters for `GET /v1/tenants`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTenantsParams {
+    /// Optional page size (1..=100; default 50).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Optional opaque keyset cursor from a previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl ListTenantsParams {
+    /// Validates limit and cursor into a store query.
+    pub fn into_query(self) -> Result<ListTenantsQuery, ApiError> {
+        Ok(ListTenantsQuery {
+            limit: parse_list_limit(self.limit)?,
+            before: parse_list_cursor(self.cursor)?,
+        })
+    }
+}
+
+/// Query parameters for `GET /v1/tenants/{tenant_id}/factories`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListFactoriesParams {
+    /// Optional page size (1..=100; default 50).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Optional opaque keyset cursor from a previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl ListFactoriesParams {
+    /// Validates limit and cursor into a store query.
+    pub fn into_query(self, tenant_id: Uuid) -> Result<ListFactoriesQuery, ApiError> {
+        Ok(ListFactoriesQuery {
+            tenant_id,
+            limit: parse_list_limit(self.limit)?,
+            before: parse_list_cursor(self.cursor)?,
+        })
+    }
+}
+
+/// Query parameters for `GET .../factories/{factory_id}/assets`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListAssetsParams {
+    /// Optional page size (1..=100; default 50).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Optional opaque keyset cursor from a previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl ListAssetsParams {
+    /// Validates limit and cursor into a store query.
+    pub fn into_query(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<ListAssetsQuery, ApiError> {
+        Ok(ListAssetsQuery {
+            tenant_id,
+            factory_id,
+            limit: parse_list_limit(self.limit)?,
+            before: parse_list_cursor(self.cursor)?,
+        })
+    }
+}
+
+/// Query parameters for `GET .../assets/by-qr`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssetByQrParams {
+    /// Exact QR code assigned to an asset in the factory.
+    #[serde(default)]
+    pub qr_code: Option<String>,
+}
+
+impl AssetByQrParams {
+    /// Validates the QR code query parameter.
+    pub fn into_qr_code(self) -> Result<String, ApiError> {
+        let raw = self.qr_code.ok_or_else(|| {
+            ApiError::invalid_request(
+                "qr_code must be 1..=200 characters after trimming",
+            )
+        })?;
+        trim_non_empty(&raw, "qr_code", MAX_NAME_CHARS)
+    }
 }
 
 /// `POST .../tickets/{ticket_id}/transitions` body.

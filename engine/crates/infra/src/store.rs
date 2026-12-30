@@ -21,10 +21,11 @@ use crate::error::{
     is_unique_violation, map_sqlx_error, unique_violation_constraint, ApiError,
 };
 use crate::models::{
-    AssetRecord, CommandResponse, CreateAssetCommand, CreateFactoryCommand, CreateTenantCommand,
-    CreateTicketCommand, CycleSnapshot, FactoryRecord, ListTicketsQuery, OutboxEvent, TenantRecord,
-    TicketCursor, TicketListPage, TicketSnapshot, TicketSummary, TimelineResponse,
-    TransitionCommand,
+    AssetListPage, AssetRecord, CommandResponse, CreateAssetCommand, CreateFactoryCommand,
+    CreateTenantCommand, CreateTicketCommand, CycleSnapshot, FactoryListPage, FactoryRecord,
+    ListAssetsQuery, ListCursor, ListFactoriesQuery, ListTenantsQuery, ListTicketsQuery,
+    OutboxEvent, TenantListPage, TenantRecord, TicketListPage, TicketSnapshot, TicketSummary,
+    TimelineResponse, TransitionCommand,
 };
 use crate::mongo_store::MongoStore;
 use crate::redis_store::RedisStore;
@@ -195,11 +196,7 @@ impl EngineStore {
         .fetch_one(&self.pg)
         .await
         .map_err(|err| map_sqlx_error("create tenant", err))?;
-        Ok(TenantRecord {
-            id: row.id,
-            name: row.name,
-            created_at: format_ts(row.created_at),
-        })
+        Ok(tenant_record(row))
     }
 
     /// Creates a factory under an existing tenant.
@@ -233,15 +230,7 @@ impl EngineStore {
         .fetch_one(&self.pg)
         .await
         .map_err(|err| map_sqlx_error("create factory", err))?;
-        Ok(FactoryRecord {
-            id: row.id,
-            tenant_id: row.tenant_id,
-            name: row.name,
-            timezone: row.timezone,
-            language: row.language,
-            currency: row.currency,
-            created_at: format_ts(row.created_at),
-        })
+        Ok(factory_record(row))
     }
 
     /// Creates an asset with a one-to-one QR mapping within its factory.
@@ -286,18 +275,7 @@ impl EngineStore {
             }
             Err(err) => return Err(map_sqlx_error("create asset", err)),
         };
-        Ok(AssetRecord {
-            id: row.id,
-            tenant_id: row.tenant_id,
-            factory_id: row.factory_id,
-            name: row.name,
-            description: row.description,
-            line: row.line,
-            location: row.location,
-            criticality: row.criticality,
-            qr_code: row.qr_code,
-            created_at: format_ts(row.created_at),
-        })
+        Ok(asset_record(row))
     }
 
     /// Creates a ticket in `New`, cycle 1, idempotently by `event_id`.
@@ -921,7 +899,7 @@ impl EngineStore {
         let kept = if has_more { &rows[..keep] } else { &rows[..] };
         let tickets = kept.iter().map(ticket_summary).collect();
         let next_before = if has_more {
-            kept.last().map(|row| TicketCursor {
+            kept.last().map(|row| ListCursor {
                 created_at: row.created_at,
                 id: row.id,
             })
@@ -930,6 +908,220 @@ impl EngineStore {
         };
         Ok(TicketListPage {
             tickets,
+            next_before,
+        })
+    }
+
+    /// Returns true when the tenant exists.
+    pub async fn tenant_exists(&self, tenant_id: Uuid) -> Result<bool, ApiError> {
+        let row = sqlx::query_scalar::<_, i32>("SELECT 1 FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_optional(&self.pg)
+            .await
+            .map_err(|err| map_sqlx_error("check tenant existence", err))?;
+        Ok(row.is_some())
+    }
+
+    /// Reads one tenant by ID.
+    pub async fn get_tenant(&self, tenant_id: Uuid) -> Result<TenantRecord, ApiError> {
+        let row = sqlx::query_as::<_, TenantRow>(
+            "SELECT id, name, created_at FROM tenants WHERE id = $1",
+        )
+        .bind(tenant_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("get tenant", err))?
+        .ok_or_else(|| ApiError::not_found("tenant not found"))?;
+        Ok(tenant_record(row))
+    }
+
+    /// Reads one factory within a tenant.
+    pub async fn get_factory(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<FactoryRecord, ApiError> {
+        let row = sqlx::query_as::<_, FactoryRow>(
+            "SELECT id, tenant_id, name, timezone, language, currency, created_at \
+             FROM factories WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("get factory", err))?
+        .ok_or_else(|| ApiError::not_found("factory not found"))?;
+        Ok(factory_record(row))
+    }
+
+    /// Reads one asset within a factory.
+    pub async fn get_asset(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+        asset_id: Uuid,
+    ) -> Result<AssetRecord, ApiError> {
+        let row = sqlx::query_as::<_, AssetRow>(
+            "SELECT id, tenant_id, factory_id, name, description, line, location, \
+                    criticality, qr_code, created_at \
+             FROM assets WHERE tenant_id = $1 AND factory_id = $2 AND id = $3",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .bind(asset_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("get asset", err))?
+        .ok_or_else(|| ApiError::not_found("asset not found"))?;
+        Ok(asset_record(row))
+    }
+
+    /// Reads one asset by exact QR code within a factory.
+    pub async fn get_asset_by_qr(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+        qr_code: &str,
+    ) -> Result<AssetRecord, ApiError> {
+        let row = sqlx::query_as::<_, AssetRow>(
+            "SELECT id, tenant_id, factory_id, name, description, line, location, \
+                    criticality, qr_code, created_at \
+             FROM assets WHERE tenant_id = $1 AND factory_id = $2 AND qr_code = $3",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .bind(qr_code)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("get asset by qr", err))?
+        .ok_or_else(|| ApiError::not_found("asset not found"))?;
+        Ok(asset_record(row))
+    }
+
+    /// Lists tenants using a keyset cursor ordered by `created_at DESC, id DESC`.
+    pub async fn list_tenants(
+        &self,
+        query: ListTenantsQuery,
+    ) -> Result<TenantListPage, ApiError> {
+        let limit = query.limit.clamp(1, 100);
+        let fetch_limit = i64::from(limit) + 1;
+        let before_created_at = query.before.map(|cursor| cursor.created_at);
+        let before_id = query.before.map(|cursor| cursor.id);
+
+        let rows = sqlx::query_as::<_, TenantRow>(
+            "SELECT id, name, created_at FROM tenants \
+             WHERE ($1::timestamptz IS NULL OR (created_at, id) < ($1, $2::uuid)) \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT $3",
+        )
+        .bind(before_created_at)
+        .bind(before_id)
+        .bind(fetch_limit)
+        .fetch_all(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("list tenants", err))?;
+
+        let keep = limit as usize;
+        let has_more = rows.len() > keep;
+        let kept = if has_more { &rows[..keep] } else { &rows[..] };
+        let next_before = if has_more {
+            kept.last().map(|row| ListCursor {
+                created_at: row.created_at,
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        Ok(TenantListPage {
+            tenants: kept.iter().cloned().map(tenant_record).collect(),
+            next_before,
+        })
+    }
+
+    /// Lists factories in one tenant ordered by `created_at DESC, id DESC`.
+    pub async fn list_factories(
+        &self,
+        query: ListFactoriesQuery,
+    ) -> Result<FactoryListPage, ApiError> {
+        let limit = query.limit.clamp(1, 100);
+        let fetch_limit = i64::from(limit) + 1;
+        let before_created_at = query.before.map(|cursor| cursor.created_at);
+        let before_id = query.before.map(|cursor| cursor.id);
+
+        let rows = sqlx::query_as::<_, FactoryRow>(
+            "SELECT id, tenant_id, name, timezone, language, currency, created_at \
+             FROM factories \
+             WHERE tenant_id = $1 \
+               AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3::uuid)) \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT $4",
+        )
+        .bind(query.tenant_id)
+        .bind(before_created_at)
+        .bind(before_id)
+        .bind(fetch_limit)
+        .fetch_all(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("list factories", err))?;
+
+        let keep = limit as usize;
+        let has_more = rows.len() > keep;
+        let kept = if has_more { &rows[..keep] } else { &rows[..] };
+        let next_before = if has_more {
+            kept.last().map(|row| ListCursor {
+                created_at: row.created_at,
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        Ok(FactoryListPage {
+            factories: kept.iter().cloned().map(factory_record).collect(),
+            next_before,
+        })
+    }
+
+    /// Lists assets in one factory ordered by `created_at DESC, id DESC`.
+    pub async fn list_assets(
+        &self,
+        query: ListAssetsQuery,
+    ) -> Result<AssetListPage, ApiError> {
+        let limit = query.limit.clamp(1, 100);
+        let fetch_limit = i64::from(limit) + 1;
+        let before_created_at = query.before.map(|cursor| cursor.created_at);
+        let before_id = query.before.map(|cursor| cursor.id);
+
+        let rows = sqlx::query_as::<_, AssetRow>(
+            "SELECT id, tenant_id, factory_id, name, description, line, location, \
+                    criticality, qr_code, created_at \
+             FROM assets \
+             WHERE tenant_id = $1 AND factory_id = $2 \
+               AND ($3::timestamptz IS NULL OR (created_at, id) < ($3, $4::uuid)) \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT $5",
+        )
+        .bind(query.tenant_id)
+        .bind(query.factory_id)
+        .bind(before_created_at)
+        .bind(before_id)
+        .bind(fetch_limit)
+        .fetch_all(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("list assets", err))?;
+
+        let keep = limit as usize;
+        let has_more = rows.len() > keep;
+        let kept = if has_more { &rows[..keep] } else { &rows[..] };
+        let next_before = if has_more {
+            kept.last().map(|row| ListCursor {
+                created_at: row.created_at,
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        Ok(AssetListPage {
+            assets: kept.iter().cloned().map(asset_record).collect(),
             next_before,
         })
     }
@@ -1299,6 +1491,41 @@ async fn load_snapshot(
     ticket_id: Uuid,
 ) -> Result<Option<TicketSnapshot>, sqlx::Error> {
     load_snapshot_by_id(&mut *conn, tenant_id, factory_id, ticket_id).await
+}
+
+fn tenant_record(row: TenantRow) -> TenantRecord {
+    TenantRecord {
+        id: row.id,
+        name: row.name,
+        created_at: format_ts(row.created_at),
+    }
+}
+
+fn factory_record(row: FactoryRow) -> FactoryRecord {
+    FactoryRecord {
+        id: row.id,
+        tenant_id: row.tenant_id,
+        name: row.name,
+        timezone: row.timezone,
+        language: row.language,
+        currency: row.currency,
+        created_at: format_ts(row.created_at),
+    }
+}
+
+fn asset_record(row: AssetRow) -> AssetRecord {
+    AssetRecord {
+        id: row.id,
+        tenant_id: row.tenant_id,
+        factory_id: row.factory_id,
+        name: row.name,
+        description: row.description,
+        line: row.line,
+        location: row.location,
+        criticality: row.criticality,
+        qr_code: row.qr_code,
+        created_at: format_ts(row.created_at),
+    }
 }
 
 fn ticket_summary(ticket: &TicketRow) -> TicketSummary {

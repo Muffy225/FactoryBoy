@@ -4106,6 +4106,377 @@ def run_suite() -> None:
         "T14 database check constraint rejects non-monotonic acknowledged_at",
     )
 
+    # ------------------------------------------------------------------ 15
+    section("15. Directory read APIs: tenants, factories, assets, and QR lookup")
+
+    admin_token = bootstrap_admin()
+    resp = http(
+        "POST", "/v1/tenants", tenant_payload(f"Tenant T15 A {rid}"), token=admin_token
+    )
+    CHECKS.eq(resp.status, 201, "T15 tenant A created")
+    tenant_a = resp.json
+    tenant_a_id = tenant_a["id"]
+    resp = http(
+        "POST", "/v1/tenants", tenant_payload(f"Tenant T15 B {rid}"), token=admin_token
+    )
+    CHECKS.eq(resp.status, 201, "T15 tenant B created")
+    tenant_b = resp.json
+    tenant_b_id = tenant_b["id"]
+
+    factory_a1_path = f"/v1/tenants/{tenant_a_id}/factories"
+    resp = http(
+        "POST", factory_a1_path, factory_payload(f"Factory T15 A1 {rid}"), token=admin_token
+    )
+    CHECKS.eq(resp.status, 201, "T15 factory A1 created")
+    factory_a1 = resp.json
+    fa1 = factory_a1["id"]
+    resp = http(
+        "POST", factory_a1_path, factory_payload(f"Factory T15 A2 {rid}"), token=admin_token
+    )
+    CHECKS.eq(resp.status, 201, "T15 factory A2 created")
+    factory_a2 = resp.json
+    fa2 = factory_a2["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_b_id}/factories",
+        factory_payload(f"Factory T15 B1 {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T15 factory B1 created")
+    factory_b1 = resp.json
+    fb1 = factory_b1["id"]
+
+    shared_qr = f"qr-t15-shared-{rid}"
+    padded_qr_raw = f"  qr-t15-padded-{rid}  "
+    padded_qr = padded_qr_raw.strip()
+    a3_qr = f"qr-t15-a3-{rid}"
+    b1_qr = f"qr-t15-b1-{rid}"
+
+    assets_a1_path = f"/v1/tenants/{tenant_a_id}/factories/{fa1}/assets"
+    resp = http("POST", assets_a1_path, asset_payload(f"Asset T15 A1 {rid}", shared_qr), token=admin_token)
+    CHECKS.eq(resp.status, 201, "T15 asset A1 created")
+    asset_a1 = resp.json
+    resp = http(
+        "POST",
+        assets_a1_path,
+        asset_payload(f"Asset T15 A2 {rid}", padded_qr_raw),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T15 asset A2 created")
+    asset_a2 = resp.json
+    CHECKS.eq(asset_a2.get("qr_code"), padded_qr, "T15 asset A2 QR stored trimmed")
+    resp = http(
+        "POST",
+        assets_a1_path,
+        asset_payload(f"Asset T15 A3 {rid}", a3_qr),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T15 asset A3 created")
+    asset_a3 = resp.json
+
+    assets_a2_path = f"/v1/tenants/{tenant_a_id}/factories/{fa2}/assets"
+    resp = http(
+        "POST", assets_a2_path, asset_payload(f"Asset T15 A4 {rid}", shared_qr), token=admin_token
+    )
+    CHECKS.eq(resp.status, 201, "T15 asset A4 created in factory A2 with same QR")
+    asset_a4 = resp.json
+
+    assets_b1_path = f"/v1/tenants/{tenant_b_id}/factories/{fb1}/assets"
+    resp = http(
+        "POST", assets_b1_path, asset_payload(f"Asset T15 B1 {rid}", b1_qr), token=admin_token
+    )
+    CHECKS.eq(resp.status, 201, "T15 asset B1 created")
+    asset_b1 = resp.json
+
+    tenant_a_id_by_asset = {a["id"]: a for a in (asset_a1, asset_a2, asset_a3)}
+    tenant_a_id_by_asset[asset_a4["id"]] = asset_a4
+
+    # Membership: operator is a member of factory A1 only, not A2 or B1.
+    op_actor = f"e2e-t15-op-{rid}"
+    op_token = ensure_actor_token(op_actor)
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_a_id}/factories/{fa1}/memberships",
+        {"actor_id": op_actor, "role": "operator_reporter"},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T15 op membership assigned in factory A1")
+
+    # Tenant detail: admin-only.
+    resp = http("GET", f"/v1/tenants/{tenant_a_id}", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 admin reads tenant A detail")
+    CHECKS.eq(resp.json, tenant_a, "T15 tenant A detail equals created record")
+    resp = http("GET", f"/v1/tenants/{tenant_b_id}", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 admin reads tenant B detail")
+    CHECKS.eq(resp.json, tenant_b, "T15 tenant B detail equals created record")
+    resp = http("GET", f"/v1/tenants/{uuid.uuid4()}", token=admin_token)
+    assert_error(resp, 404, "not_found", "T15 unknown tenant detail")
+    resp = http("GET", "/v1/tenants/not-a-uuid", token=admin_token)
+    assert_error(resp, 400, "invalid_request", "T15 invalid tenant UUID path")
+    resp = http("GET", "/v1/tenants", token=op_token)
+    assert_error(resp, 403, "forbidden", "T15 non-admin tenant list denied")
+    resp = http("GET", f"/v1/tenants/{tenant_a_id}", token=op_token)
+    assert_error(resp, 403, "forbidden", "T15 non-admin denied")
+
+    # Tenant list: admin-only keyset pagination.
+    expected_tenants = psql(
+        "SELECT id FROM tenants ORDER BY created_at DESC, id DESC LIMIT 2"
+    ).splitlines()
+    CHECKS.eq(len(expected_tenants), 2, "T15 at least two tenants exist")
+    CHECKS.ok(
+        {expected_tenants[0], expected_tenants[1]} == {tenant_a_id, tenant_b_id},
+        "T15 newest tenants are this section's tenants",
+    )
+    resp = http("GET", "/v1/tenants?limit=1", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 tenant list page 1 status")
+    CHECKS.eq(set(resp.json.keys()), {"tenants", "next_cursor"}, "T15 tenant list shape")
+    CHECKS.eq(
+        set(resp.json["tenants"][0].keys()),
+        {"id", "name", "created_at"},
+        "T15 tenant list record shape",
+    )
+    CHECKS.eq(resp.json["tenants"][0]["id"], expected_tenants[0], "T15 tenant list page 1 order")
+    session_t15 = resp.json["next_cursor"]
+    CHECKS.ok(
+        isinstance(session_t15, str) and session_t15.startswith("v1."),
+        "T15 tenant list page 1 cursor",
+    )
+    resp = http(
+        "GET",
+        f"/v1/tenants?limit=1&cursor={urllib.parse.quote(session_t15)}",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T15 tenant list page 2 status")
+    CHECKS.eq(len(resp.json["tenants"]), 1, "T15 tenant list page 2 size")
+    CHECKS.eq(resp.json["tenants"][0]["id"], expected_tenants[1], "T15 tenant list page 2 order")
+
+    for label, query in [
+        ("limit zero", "limit=0"),
+        ("limit over max", "limit=101"),
+        ("limit not integer", "limit=abc"),
+        ("bad cursor", "cursor=not-a-cursor"),
+        ("unknown param", "extra=1"),
+    ]:
+        resp = http("GET", f"/v1/tenants?{query}", token=admin_token)
+        assert_error(resp, 400, "invalid_request", f"T15 tenant list {label}")
+
+    # Factory detail: admin or factory member; unknown -> 404 before membership.
+    resp = http("GET", f"/v1/tenants/{tenant_a_id}/factories/{fa1}", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 admin reads factory A1")
+    CHECKS.eq(resp.json, factory_a1, "T15 factory A1 detail equals created record")
+    resp = http("GET", f"/v1/tenants/{tenant_a_id}/factories/{fa1}", token=op_token)
+    CHECKS.eq(resp.status, 200, "T15 member reads factory A1")
+    CHECKS.eq(resp.json, factory_a1, "T15 member factory A1 detail equals created record")
+    resp = http("GET", f"/v1/tenants/{tenant_a_id}/factories/{fa2}", token=op_token)
+    assert_error(resp, 403, "forbidden", "T15 non-member denied other factory A2")
+    resp = http(
+        "GET", f"/v1/tenants/{tenant_b_id}/factories/{fb1}", token=admin_token
+    )
+    CHECKS.eq(resp.status, 200, "T15 admin reads factory B1")
+    CHECKS.eq(resp.json, factory_b1, "T15 factory B1 detail equals created record")
+    resp = http(
+        "GET", f"/v1/tenants/{tenant_a_id}/factories/{uuid.uuid4()}", token=admin_token
+    )
+    assert_error(resp, 404, "not_found", "T15 unknown factory detail")
+    resp = http(
+        "GET", f"/v1/tenants/{tenant_b_id}/factories/{fa1}", token=admin_token
+    )
+    assert_error(resp, 404, "not_found", "T15 factory detail wrong tenant")
+
+    # Factory list: admin-only; ordered created_at DESC, id DESC.
+    expected_factories = psql(
+        "SELECT id FROM factories "
+        f"WHERE tenant_id = '{tenant_a_id}' "
+        "ORDER BY created_at DESC, id DESC"
+    ).splitlines()
+    CHECKS.eq(len(expected_factories), 2, "T15 tenant A has two factories")
+    resp = http("GET", f"/v1/tenants/{tenant_a_id}/factories?limit=1", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 factory list page 1 status")
+    CHECKS.eq(set(resp.json.keys()), {"factories", "next_cursor"}, "T15 factory list shape")
+    CHECKS.eq(resp.json["factories"][0]["id"], expected_factories[0], "T15 factory page 1 order")
+    factory_cursor = resp.json["next_cursor"]
+    CHECKS.ok(isinstance(factory_cursor, str) and factory_cursor.startswith("v1."), "T15 factory cursor")
+    resp = http(
+        "GET",
+        f"/v1/tenants/{tenant_a_id}/factories?limit=1&cursor={urllib.parse.quote(factory_cursor)}",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T15 factory list page 2 status")
+    CHECKS.eq(resp.json["factories"][0]["id"], expected_factories[1], "T15 factory page 2 order")
+    CHECKS.eq(resp.json["next_cursor"], None, "T15 factory last page has null cursor")
+    resp = http("GET", f"/v1/tenants/{tenant_a_id}/factories?limit=2", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 factory list limit 2 status")
+    CHECKS.eq(
+        [r["id"] for r in resp.json["factories"]],
+        expected_factories,
+        "T15 factory list order matches keyset",
+    )
+    CHECKS.eq(resp.json["next_cursor"], None, "T15 factory list complete page cursor null")
+    resp = http("GET", f"/v1/tenants/{tenant_b_id}/factories", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 tenant B factory list status")
+    CHECKS.eq(resp.json["factories"], [factory_b1], "T15 tenant B factory list isolated")
+    resp = http("GET", f"/v1/tenants/{tenant_a_id}/factories?limit=1", token=op_token)
+    assert_error(resp, 403, "forbidden", "T15 non-admin factory list denied")
+    resp = http(
+        "GET", f"/v1/tenants/{uuid.uuid4()}/factories", token=admin_token
+    )
+    assert_error(resp, 404, "not_found", "T15 factory list unknown tenant")
+    for label, query in [
+        ("limit zero", "limit=0"),
+        ("limit over max", "limit=101"),
+        ("bad cursor", "cursor=bogus"),
+        ("unknown param", "foo=1"),
+    ]:
+        resp = http(
+            "GET", f"/v1/tenants/{tenant_a_id}/factories?{query}", token=admin_token
+        )
+        assert_error(resp, 400, "invalid_request", f"T15 factory list {label}")
+
+    # Asset list: membership or admin; keyset pagination.
+    expected_assets = psql(
+        "SELECT id FROM assets "
+        f"WHERE tenant_id = '{tenant_a_id}' AND factory_id = '{fa1}' "
+        "ORDER BY created_at DESC, id DESC"
+    ).splitlines()
+    CHECKS.eq(len(expected_assets), 3, "T15 factory A1 has three assets")
+    resp = http("GET", f"{assets_a1_path}?limit=2", token=op_token)
+    CHECKS.eq(resp.status, 200, "T15 asset list page 1 status")
+    CHECKS.eq(set(resp.json.keys()), {"assets", "next_cursor"}, "T15 asset list shape")
+    CHECKS.eq(
+        [r["id"] for r in resp.json["assets"]],
+        expected_assets[:2],
+        "T15 asset list page 1 order",
+    )
+    for record in resp.json["assets"]:
+        CHECKS.eq(
+            record,
+            tenant_a_id_by_asset[record["id"]],
+            "T15 asset list record equals created record",
+        )
+    asset_cursor = resp.json["next_cursor"]
+    CHECKS.ok(isinstance(asset_cursor, str) and asset_cursor.startswith("v1."), "T15 asset cursor")
+    resp = http(
+        "GET",
+        f"{assets_a1_path}?limit=2&cursor={urllib.parse.quote(asset_cursor)}",
+        token=op_token,
+    )
+    CHECKS.eq(resp.status, 200, "T15 asset list page 2 status")
+    CHECKS.eq(
+        [r["id"] for r in resp.json["assets"]],
+        expected_assets[2:],
+        "T15 asset list page 2 order",
+    )
+    CHECKS.eq(resp.json["next_cursor"], None, "T15 asset last page cursor null")
+    CHECKS.eq(
+        resp.json["assets"][0],
+        tenant_a_id_by_asset[resp.json["assets"][0]["id"]],
+        "T15 asset page 2 record equals created record",
+    )
+    resp = http("GET", assets_a2_path, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 admin lists factory A2 assets")
+    CHECKS.eq(resp.json["assets"], [asset_a4], "T15 factory A2 asset list isolated")
+    CHECKS.eq(resp.json["next_cursor"], None, "T15 single asset page cursor null")
+    resp = http("GET", assets_a2_path, token=op_token)
+    assert_error(resp, 403, "forbidden", "T15 non-member asset list denied")
+    resp = http(
+        "GET", f"/v1/tenants/{tenant_a_id}/factories/{uuid.uuid4()}/assets", token=admin_token
+    )
+    assert_error(resp, 404, "not_found", "T15 asset list unknown factory")
+    resp = http(
+        "GET", f"/v1/tenants/{tenant_b_id}/factories/{fa1}/assets", token=admin_token
+    )
+    assert_error(resp, 404, "not_found", "T15 asset list wrong tenant/factory pair")
+    for label, query in [
+        ("limit zero", "limit=0"),
+        ("limit over max", "limit=101"),
+        ("limit not integer", "limit=abc"),
+        ("bad cursor", "cursor=v1.bad"),
+        ("unknown param", "status=New"),
+    ]:
+        resp = http("GET", f"{assets_a1_path}?{query}", token=admin_token)
+        assert_error(resp, 400, "invalid_request", f"T15 asset list {label}")
+
+    # Asset detail: membership or admin; unknown/cross-factory -> 404.
+    asset_a1_path = f"{assets_a1_path}/{asset_a1['id']}"
+    resp = http("GET", asset_a1_path, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 admin reads asset A1")
+    CHECKS.eq(resp.json, asset_a1, "T15 asset A1 detail equals created record")
+    resp = http("GET", asset_a1_path, token=op_token)
+    CHECKS.eq(resp.status, 200, "T15 member reads asset A1")
+    CHECKS.eq(resp.json, asset_a1, "T15 member asset A1 equals created record")
+    resp = http("GET", f"{assets_a2_path}/{asset_a1['id']}", token=admin_token)
+    assert_error(resp, 404, "not_found", "T15 cross-factory asset detail")
+    resp = http("GET", f"{assets_a2_path}/{asset_a4['id']}", token=op_token)
+    assert_error(resp, 403, "forbidden", "T15 non-member asset detail denied")
+    resp = http(
+        "GET", f"/v1/tenants/{tenant_b_id}/factories/{fb1}/assets/{asset_a1['id']}", token=admin_token
+    )
+    assert_error(resp, 404, "not_found", "T15 asset detail wrong tenant")
+    resp = http("GET", f"{assets_a1_path}/{uuid.uuid4()}", token=admin_token)
+    assert_error(resp, 404, "not_found", "T15 unknown asset detail")
+    resp = http("GET", f"{assets_a1_path}/not-a-uuid", token=admin_token)
+    assert_error(resp, 400, "invalid_request", "T15 invalid asset UUID path")
+
+    # QR lookup: exact trimmed match within factory; membership or admin.
+    def by_qr_url(tenant_id: str, factory_id: str, qr: str) -> str:
+        return (
+            f"/v1/tenants/{tenant_id}/factories/{factory_id}/assets/by-qr"
+            f"?qr_code={urllib.parse.quote(qr)}"
+        )
+
+    resp = http("GET", by_qr_url(tenant_a_id, fa1, shared_qr), token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 admin QR lookup in factory A1")
+    CHECKS.eq(resp.json, asset_a1, "T15 QR lookup in factory A1 returns asset A1")
+    resp = http("GET", by_qr_url(tenant_a_id, fa2, shared_qr), token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 admin QR lookup in factory A2")
+    CHECKS.eq(resp.json, asset_a4, "T15 QR lookup in factory A2 returns asset A4")
+    resp = http("GET", by_qr_url(tenant_a_id, fa1, shared_qr), token=op_token)
+    CHECKS.eq(resp.status, 200, "T15 member QR lookup in factory A1")
+    CHECKS.eq(resp.json, asset_a1, "T15 member QR lookup returns asset A1")
+    resp = http("GET", by_qr_url(tenant_a_id, fa2, shared_qr), token=op_token)
+    assert_error(resp, 403, "forbidden", "T15 non-member QR lookup denied")
+    resp = http("GET", by_qr_url(tenant_a_id, fa1, padded_qr_raw), token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 QR lookup trims query")
+    CHECKS.eq(resp.json, asset_a2, "T15 trimmed QR lookup returns asset A2")
+    resp = http("GET", by_qr_url(tenant_a_id, fa1, shared_qr.upper()), token=admin_token)
+    assert_error(resp, 404, "not_found", "T15 QR lookup is case-sensitive")
+    resp = http("GET", by_qr_url(tenant_a_id, fa1, b1_qr), token=admin_token)
+    assert_error(resp, 404, "not_found", "T15 QR lookup wrong factory/tenant")
+    resp = http("GET", by_qr_url(tenant_b_id, fb1, b1_qr), token=admin_token)
+    CHECKS.eq(resp.status, 200, "T15 QR lookup in factory B1")
+    CHECKS.eq(resp.json, asset_b1, "T15 QR lookup in factory B1 returns asset B1")
+    resp = http("GET", by_qr_url(tenant_a_id, fa1, f"qr-t15-missing-{rid}"), token=admin_token)
+    assert_error(resp, 404, "not_found", "T15 unknown QR lookup")
+    resp = http(
+        "GET",
+        f"/v1/tenants/{tenant_a_id}/factories/{uuid.uuid4()}/assets/by-qr?qr_code={shared_qr}",
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T15 QR lookup unknown factory")
+
+    by_qr_base = f"{assets_a1_path}/by-qr"
+    for label, query in [
+        ("missing qr_code", ""),
+        ("empty qr_code", "?qr_code="),
+        ("whitespace qr_code", "?qr_code=%20%20"),
+        ("overlong qr_code", f"?qr_code={'A' * 201}"),
+        ("unknown param", f"?qr_code={urllib.parse.quote(shared_qr)}&extra=1"),
+    ]:
+        resp = http("GET", f"{by_qr_base}{query}", token=admin_token)
+        assert_error(resp, 400, "invalid_request", f"T15 QR lookup {label}")
+
+    # Directory keyset indexes exist.
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM pg_indexes WHERE indexname IN ("
+            "'idx_tenants_created',"
+            "'idx_factories_tenant_created',"
+            "'idx_assets_factory_created')"
+        ),
+        "3",
+        "T15 directory keyset indexes exist",
+    )
+
 
 def main() -> int:
     try:
