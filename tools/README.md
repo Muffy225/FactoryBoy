@@ -41,3 +41,17 @@ python tools/check_repo.py
 - For now, use Git and a `.gitignore`-aware `rg` (ripgrep) for text search. Engine source files live under `engine/` (Rust workspace, C++ transition module, SQL migration, and end-to-end tests); they are not required by this checker.
 - Start from the entry points: [README.md](../README.md) and [docs/README.md](../docs/README.md) (documentation index).
 - Do not add a heavy code indexer or semantic search tool yet. Revisit when real source code or content volume makes direct reading and `rg` insufficient.
+
+## Backup and restore drill
+
+Run from the repository root against the running local Compose stack:
+
+```text
+python tools/backup_drill.py                # backup + restore drill + verification
+python tools/backup_drill.py --backup-only  # write a dump without restoring
+```
+
+- **Requirements:** Python 3.9+ (standard library only), Docker with the local Compose stack up, and the `postgres:17-alpine` image available locally (the drill never pulls). Exits `0` on PASS and `1` on any failure.
+- **Behaviour:** dumps the engine database with `pg_dump` into `backups/` (git-ignored; synthetic data only — never point it at a database with real customer data), restores the dump into a disposable name-pinned scratch container (`factoryboy-restore-drill`, no host port, force-removed even on failure), and verifies the restored copy against the source: row counts for every table including `_sqlx_migrations`, table/index/trigger/CHECK-constraint counts, `event_ledger` and ticket-state fingerprints, the append-only ledger trigger, and a cycle timestamp CHECK constraint. The running stack is never written to.
+- **Verified locally (2026-12-30):** PASS with 26 checks; the drill is recorded in the root README's [Local verification record](../README.md#local-verification-record-2026-12-29) and the [runbook](../docs/runbook.md#backup-export-and-restore). Production backup encryption, schedule, retention, and a target-deployment restore test remain **To verify**.
+- **Limitations:** local synthetic-data rehearsal only; it does not back up MongoDB (rebuildable from PostgreSQL), Baserow, ODK Central, or n8n, and it does not test encrypted/offsite storage.
