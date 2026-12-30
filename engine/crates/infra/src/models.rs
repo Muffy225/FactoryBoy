@@ -214,6 +214,64 @@ pub struct TicketSnapshot {
     pub cycles: Vec<CycleSnapshot>,
 }
 
+/// Keyset position for the ticket list endpoint (`created_at DESC, id DESC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TicketCursor {
+    /// Creation event time of the last row of the previous page.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// Ticket UUID of the last row of the previous page.
+    pub id: Uuid,
+}
+
+/// Query input for listing tickets in one factory scope.
+#[derive(Debug, Clone)]
+pub struct ListTicketsQuery {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Optional exact status filter.
+    pub status: Option<factoryboy_core::TicketStatus>,
+    /// Optional asset filter.
+    pub asset_id: Option<Uuid>,
+    /// Page size, 1..=100 (validated by the HTTP layer).
+    pub limit: u32,
+    /// Exclusive keyset position; rows at or after the cursor are excluded.
+    pub before: Option<TicketCursor>,
+}
+
+/// Ticket summary returned by the list endpoint (no cycle history).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TicketSummary {
+    /// Ticket UUID string.
+    pub id: String,
+    /// Tenant UUID string.
+    pub tenant_id: String,
+    /// Factory UUID string.
+    pub factory_id: String,
+    /// Asset UUID string.
+    pub asset_id: String,
+    /// Current workflow status.
+    pub status: String,
+    /// Current cycle number.
+    pub cycle_no: i32,
+    /// Ticket version, incremented by each applied transition.
+    pub version: i32,
+    /// RFC 3339 UTC creation timestamp (creation event time).
+    pub created_at: String,
+    /// RFC 3339 UTC last applied transition time.
+    pub updated_at: String,
+}
+
+/// One page of tickets plus the keyset position of the next page, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketListPage {
+    /// Tickets ordered by `created_at DESC, id DESC`.
+    pub tickets: Vec<TicketSummary>,
+    /// Cursor for the next page; `None` when this page is the last.
+    pub next_before: Option<TicketCursor>,
+}
+
 /// PostgreSQL transactional outbox payload projected to MongoDB.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OutboxEvent {

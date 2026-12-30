@@ -3547,6 +3547,566 @@ def run_suite() -> None:
     )
 
 
+    # ------------------------------------------------------------------ 14
+    section("14. Ticketing read API, event-time integrity, and source uniqueness")
+
+    admin_token = bootstrap_admin()
+    resp = http("POST", "/v1/tenants", tenant_payload(f"Tenant T14 {rid}"), token=admin_token)
+    CHECKS.eq(resp.status, 201, "T14 tenant created")
+    tenant_t14 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t14}/factories",
+        factory_payload(f"Factory T14 A {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T14 factory A created")
+    factory_t14_a = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t14}/factories",
+        factory_payload(f"Factory T14 B {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T14 factory B created")
+    factory_t14_b = resp.json["id"]
+
+    def t14_asset(factory_id, label, qr):
+        r = http(
+            "POST",
+            f"/v1/tenants/{tenant_t14}/factories/{factory_id}/assets",
+            asset_payload(label, qr),
+            token=admin_token,
+        )
+        if r.status != 201:
+            raise RuntimeError(f"T14 asset create failed: {r.status} {r.text()}")
+        return r.json["id"]
+
+    asset_t14_a1 = t14_asset(factory_t14_a, f"Asset T14 A1 {rid}", f"QR-T14-A1-{rid}")
+    asset_t14_a2 = t14_asset(factory_t14_a, f"Asset T14 A2 {rid}", f"QR-T14-A2-{rid}")
+    asset_t14_b1 = t14_asset(factory_t14_b, f"Asset T14 B1 {rid}", f"QR-T14-B1-{rid}")
+
+    op_t14 = f"t14-op-{rid}"
+    sup_t14 = f"t14-sup-{rid}"
+    outsider_t14 = f"t14-outsider-{rid}"
+    op_t14_token = ensure_actor_token(op_t14)
+    sup_t14_token = ensure_actor_token(sup_t14)
+    outsider_t14_token = ensure_actor_token(outsider_t14)
+    ensure_membership(tenant_t14, factory_t14_a, op_t14, "operator_reporter")
+    ensure_membership(tenant_t14, factory_t14_a, sup_t14, "supervisor_technician")
+    ensure_membership(tenant_t14, factory_t14_b, op_t14, "operator_reporter")
+
+    list_path_a = f"/v1/tenants/{tenant_t14}/factories/{factory_t14_a}/tickets"
+    list_path_b = f"/v1/tenants/{tenant_t14}/factories/{factory_t14_b}/tickets"
+
+    # Empty list shape.
+    resp = http("GET", list_path_a, token=op_t14_token)
+    CHECKS.eq(resp.status, 200, "T14 empty ticket list")
+    CHECKS.eq(resp.json, {"tickets": [], "next_cursor": None}, "T14 empty list shape")
+
+    # Create three tickets in factory A; t2 and t3 share created_at to test id tie-breaking.
+    sub1 = f"t14-sub-{rid}-1"
+    t14_create_1 = {
+        "event_id": f"{prefix}-t14-create-1",
+        "asset_id": asset_t14_a1,
+        "occurred_at": ts(4010),
+        "source_submission_id": sub1,
+        "source_form_version": "form-v1",
+    }
+    resp = http("POST", list_path_a, t14_create_1, token=op_t14_token)
+    CHECKS.eq(resp.status, 201, "T14 create ticket 1")
+    ticket_t14_1 = resp.json["ticket"]
+    t14_create_2 = {
+        "event_id": f"{prefix}-t14-create-2",
+        "asset_id": asset_t14_a1,
+        "occurred_at": ts(4030),
+    }
+    resp = http("POST", list_path_a, t14_create_2, token=op_t14_token)
+    CHECKS.eq(resp.status, 201, "T14 create ticket 2")
+    ticket_t14_2 = resp.json["ticket"]
+    t14_create_3 = {
+        "event_id": f"{prefix}-t14-create-3",
+        "asset_id": asset_t14_a2,
+        "occurred_at": ts(4030),
+    }
+    resp = http("POST", list_path_a, t14_create_3, token=op_t14_token)
+    CHECKS.eq(resp.status, 201, "T14 create ticket 3")
+    ticket_t14_3 = resp.json["ticket"]
+
+    expected_order = [
+        row[1]
+        for row in sorted(
+            [
+                (ticket_t14_1["created_at"], ticket_t14_1["id"]),
+                (ticket_t14_2["created_at"], ticket_t14_2["id"]),
+                (ticket_t14_3["created_at"], ticket_t14_3["id"]),
+            ],
+            reverse=True,
+        )
+    ]
+
+    # Default list ordering and summary shape.
+    resp = http("GET", list_path_a, token=op_t14_token)
+    CHECKS.eq(resp.status, 200, "T14 list tickets as member")
+    CHECKS.eq(
+        [t["id"] for t in resp.json.get("tickets", [])],
+        expected_order,
+        "T14 list ordered by created_at DESC, id DESC",
+    )
+    CHECKS.eq(resp.json.get("next_cursor"), None, "T14 single-page next_cursor null")
+    summary_fields = {
+        "id",
+        "tenant_id",
+        "factory_id",
+        "asset_id",
+        "status",
+        "cycle_no",
+        "version",
+        "created_at",
+        "updated_at",
+    }
+    CHECKS.eq(
+        set(resp.json["tickets"][0].keys()),
+        summary_fields,
+        "T14 list summary fields",
+    )
+    CHECKS.ok(
+        all("cycles" not in t for t in resp.json["tickets"]),
+        "T14 list summary omits cycle history",
+    )
+
+    # Keyset pagination with limit=2.
+    resp = http("GET", f"{list_path_a}?limit=2", token=op_t14_token)
+    CHECKS.eq(resp.status, 200, "T14 list page 1")
+    CHECKS.eq(
+        [t["id"] for t in resp.json.get("tickets", [])],
+        expected_order[:2],
+        "T14 list page 1 contents",
+    )
+    page1_cursor = resp.json.get("next_cursor")
+    CHECKS.ok(isinstance(page1_cursor, str) and bool(page1_cursor), "T14 page 1 cursor present")
+    query2 = urllib.parse.urlencode({"limit": "2", "cursor": page1_cursor})
+    resp = http("GET", f"{list_path_a}?{query2}", token=op_t14_token)
+    CHECKS.eq(resp.status, 200, "T14 list page 2")
+    CHECKS.eq(
+        [t["id"] for t in resp.json.get("tickets", [])],
+        expected_order[2:],
+        "T14 list page 2 contents",
+    )
+    CHECKS.eq(resp.json.get("next_cursor"), None, "T14 last page cursor null")
+
+    # Limit=1 walks each page; page 3 has exactly one row and no cursor.
+    resp = http("GET", f"{list_path_a}?limit=1", token=op_t14_token)
+    CHECKS.eq(resp.status, 200, "T14 limit=1 page 1")
+    CHECKS.eq(resp.json["tickets"][0]["id"], expected_order[0], "T14 limit=1 page 1 row")
+    cursor_first = resp.json["next_cursor"]
+    query_next = urllib.parse.urlencode({"limit": "1", "cursor": cursor_first})
+    resp = http("GET", f"{list_path_a}?{query_next}", token=op_t14_token)
+    CHECKS.eq(resp.status, 200, "T14 limit=1 page 2")
+    CHECKS.eq(resp.json["tickets"][0]["id"], expected_order[1], "T14 limit=1 page 2 row")
+
+    # Filters.
+    resp = http("GET", f"{list_path_a}?status=New", token=op_t14_token)
+    CHECKS.eq(
+        [t["id"] for t in resp.json.get("tickets", [])],
+        expected_order,
+        "T14 status=New filter",
+    )
+    resp = http("GET", f"{list_path_a}?status=Verified", token=op_t14_token)
+    CHECKS.eq(resp.status, 200, "T14 status=Verified empty filter")
+    CHECKS.eq(resp.json, {"tickets": [], "next_cursor": None}, "T14 empty filtered list")
+    resp = http("GET", f"{list_path_a}?asset_id={asset_t14_a2}", token=op_t14_token)
+    CHECKS.eq(
+        [t["id"] for t in resp.json.get("tickets", [])],
+        [ticket_t14_3["id"]],
+        "T14 asset filter",
+    )
+    query_filter = urllib.parse.urlencode(
+        {"status": "New", "asset_id": asset_t14_a1, "limit": "100"}
+    )
+    resp = http("GET", f"{list_path_a}?{query_filter}", token=op_t14_token)
+    CHECKS.eq(
+        [t["id"] for t in resp.json.get("tickets", [])],
+        [
+            tid
+            for tid in expected_order
+            if tid in (ticket_t14_1["id"], ticket_t14_2["id"])
+        ],
+        "T14 combined status and asset filter",
+    )
+
+    # Invalid query inputs.
+    for bad_query, label in (
+        ("status=Closed", "Closed is not a status"),
+        ("status=Newest", "unknown status value"),
+        ("limit=0", "limit below range"),
+        ("limit=101", "limit above range"),
+        ("limit=-1", "negative limit"),
+        ("limit=abc", "non-integer limit"),
+        ("asset_id=not-a-uuid", "asset_id not a UUID"),
+        ("cursor=bogus", "bad cursor"),
+        ("cursor=v1.abc.00000000-0000-0000-0000-000000000000", "cursor bad micros"),
+        ("cursor=v1.0.not-a-uuid", "cursor bad uuid"),
+        ("cursor=v1.0.00000000-0000-0000-0000-000000000000.extra", "cursor extra part"),
+        ("unknown=1", "unknown query parameter"),
+    ):
+        resp = http("GET", f"{list_path_a}?{bad_query}", token=op_t14_token)
+        assert_error(resp, 400, "invalid_request", f"T14 list invalid {label}")
+
+    # Authorization and scoping.
+    resp = http("GET", list_path_a, token=NO_AUTH)
+    assert_error(resp, 401, "unauthenticated", "T14 list requires auth")
+    resp = http("GET", list_path_a, token=outsider_t14_token)
+    assert_error(resp, 403, "forbidden", "T14 list requires membership")
+    resp = http("GET", list_path_a, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T14 admin can list tickets")
+    CHECKS.eq(len(resp.json.get("tickets", [])), 3, "T14 admin list returns 3 tickets")
+    missing_factory = str(uuid.uuid4())
+    resp = http(
+        "GET",
+        f"/v1/tenants/{tenant_t14}/factories/{missing_factory}/tickets",
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T14 list unknown factory")
+
+    # Source-submission uniqueness is per factory: same source id in factory B succeeds.
+    resp = http("POST", list_path_b, {
+        "event_id": f"{prefix}-t14-create-b1",
+        "asset_id": asset_t14_b1,
+        "occurred_at": ts(4040),
+        "source_submission_id": sub1,
+    }, token=op_t14_token)
+    CHECKS.eq(resp.status, 201, "T14 same source_submission_id allowed in another factory")
+    ticket_t14_b = resp.json["ticket"]
+    resp = http("GET", list_path_b, token=op_t14_token)
+    CHECKS.eq(
+        [t["id"] for t in resp.json.get("tickets", [])],
+        [ticket_t14_b["id"]],
+        "T14 factory B list is isolated",
+    )
+    resp = http("GET", list_path_a, token=op_t14_token)
+    CHECKS.eq(
+        [t["id"] for t in resp.json.get("tickets", [])],
+        expected_order,
+        "T14 factory A list unaffected by factory B ticket",
+    )
+
+    # Event-time integrity: future timestamps rejected on creation and transition.
+    future_stamp = utc_stamp(datetime.now(timezone.utc) + timedelta(hours=1))
+    future_create_event = f"{prefix}-t14-future-create"
+    resp = http("POST", list_path_a, {
+        "event_id": future_create_event,
+        "asset_id": asset_t14_a1,
+        "occurred_at": future_stamp,
+    }, token=op_t14_token)
+    assert_error(resp, 400, "invalid_request", "T14 future occurred_at rejected on create")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{future_create_event}'"),
+        "0",
+        "T14 future create not ledgered",
+    )
+    future_ack_event = f"{prefix}-t14-future-ack"
+    resp = http(
+        "POST",
+        ticket_path(tenant_t14, factory_t14_a, ticket_t14_1["id"]) + "/transitions",
+        trans_payload(
+            future_ack_event,
+            "ticket.acknowledged",
+            "supervisor_technician",
+            "New",
+            1,
+            future_stamp,
+            sup_t14,
+        ),
+        token=sup_t14_token,
+    )
+    assert_error(resp, 400, "invalid_request", "T14 future occurred_at rejected on transition")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{future_ack_event}'"),
+        "0",
+        "T14 future transition not ledgered",
+    )
+
+    # Transition timestamps must not precede the latest current-cycle timestamp.
+    early_ack_event = f"{prefix}-t14-early-ack"
+    resp = http(
+        "POST",
+        ticket_path(tenant_t14, factory_t14_a, ticket_t14_1["id"]) + "/transitions",
+        trans_payload(
+            early_ack_event,
+            "ticket.acknowledged",
+            "supervisor_technician",
+            "New",
+            1,
+            ts(4009),
+            sup_t14,
+        ),
+        token=sup_t14_token,
+    )
+    assert_error(resp, 400, "invalid_request", "T14 transition before cycle opened rejected")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{early_ack_event}'"),
+        "0",
+        "T14 early transition not ledgered",
+    )
+    resp = http(
+        "GET",
+        ticket_path(tenant_t14, factory_t14_a, ticket_t14_1["id"]),
+        token=sup_t14_token,
+    )
+    CHECKS.eq(resp.json.get("status"), "New", "T14 early transition left status unchanged")
+    CHECKS.eq(resp.json.get("version"), 1, "T14 early transition left version unchanged")
+
+    # Equality with the current timestamp is allowed; ordering is then enforced.
+    ack_event = f"{prefix}-t14-ack"
+    resp = http(
+        "POST",
+        ticket_path(tenant_t14, factory_t14_a, ticket_t14_1["id"]) + "/transitions",
+        trans_payload(
+            ack_event,
+            "ticket.acknowledged",
+            "supervisor_technician",
+            "New",
+            1,
+            ts(4010),
+            sup_t14,
+        ),
+        token=sup_t14_token,
+    )
+    assert_applied(resp, 200, ack_event, False, "T14 ack equal to opened_at allowed")
+    CHECKS.eq(
+        resp.json["ticket"]["cycles"][0]["acknowledged_at"],
+        ts(4010),
+        "T14 ack timestamp equals opened_at",
+    )
+
+    early_resolve_event = f"{prefix}-t14-early-resolve"
+    resp = http(
+        "POST",
+        ticket_path(tenant_t14, factory_t14_a, ticket_t14_1["id"]) + "/transitions",
+        trans_payload(
+            early_resolve_event,
+            "ticket.resolved",
+            "supervisor_technician",
+            "Acknowledged",
+            1,
+            ts(4009),
+            sup_t14,
+        ),
+        token=sup_t14_token,
+    )
+    assert_error(resp, 400, "invalid_request", "T14 resolve before acknowledged_at rejected")
+
+    resolve_event = f"{prefix}-t14-resolve"
+    resp = http(
+        "POST",
+        ticket_path(tenant_t14, factory_t14_a, ticket_t14_1["id"]) + "/transitions",
+        trans_payload(
+            resolve_event,
+            "ticket.resolved",
+            "supervisor_technician",
+            "Acknowledged",
+            1,
+            ts(4015),
+            sup_t14,
+        ),
+        token=sup_t14_token,
+    )
+    assert_applied(resp, 200, resolve_event, False, "T14 resolve ordered after ack")
+
+    early_verify_event = f"{prefix}-t14-early-verify"
+    resp = http(
+        "POST",
+        ticket_path(tenant_t14, factory_t14_a, ticket_t14_1["id"]) + "/transitions",
+        trans_payload(
+            early_verify_event,
+            "ticket.verified",
+            "operator_reporter",
+            "Resolved",
+            1,
+            ts(4014),
+            op_t14,
+        ),
+        token=op_t14_token,
+    )
+    assert_error(resp, 400, "invalid_request", "T14 verify before resolved_at rejected")
+
+    verify_event = f"{prefix}-t14-verify"
+    resp = http(
+        "POST",
+        ticket_path(tenant_t14, factory_t14_a, ticket_t14_1["id"]) + "/transitions",
+        trans_payload(
+            verify_event,
+            "ticket.verified",
+            "operator_reporter",
+            "Resolved",
+            1,
+            ts(4020),
+            op_t14,
+        ),
+        token=op_t14_token,
+    )
+    assert_applied(resp, 200, verify_event, False, "T14 verify ordered after resolve")
+
+    # Replaying an older accepted event still returns its recorded outcome.
+    resp = http(
+        "POST",
+        ticket_path(tenant_t14, factory_t14_a, ticket_t14_1["id"]) + "/transitions",
+        trans_payload(
+            ack_event,
+            "ticket.acknowledged",
+            "supervisor_technician",
+            "New",
+            1,
+            ts(4010),
+            sup_t14,
+        ),
+        token=sup_t14_token,
+    )
+    replay_body = assert_applied(resp, 200, ack_event, True, "T14 old ack replay after verify")
+    CHECKS.eq(
+        replay_body["ticket"]["status"],
+        "Acknowledged",
+        "T14 replay returns recorded snapshot, not current state",
+    )
+
+    # Filtering reflects the transitioned status.
+    resp = http("GET", f"{list_path_a}?status=Verified", token=op_t14_token)
+    CHECKS.eq(
+        [t["id"] for t in resp.json.get("tickets", [])],
+        [ticket_t14_1["id"]],
+        "T14 status=Verified filter after verify",
+    )
+
+    # Source-submission uniqueness: new event_id + reused source_submission_id conflicts.
+    dup_source_event = f"{prefix}-t14-dup-source"
+    resp = http("POST", list_path_a, {
+        "event_id": dup_source_event,
+        "asset_id": asset_t14_a1,
+        "occurred_at": ts(4050),
+        "source_submission_id": sub1,
+    }, token=op_t14_token)
+    dup_body = assert_error(
+        resp, 409, "source_submission_conflict", "T14 duplicate source submission"
+    )
+    CHECKS.eq(
+        dup_body["error"]["details"].get("source_submission_id"),
+        sub1,
+        "T14 source conflict reports source reference",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{dup_source_event}'"),
+        "0",
+        "T14 source conflict not ledgered",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM tickets "
+            f"WHERE tenant_id = '{tenant_t14}' AND factory_id = '{factory_t14_a}'"
+        ),
+        "3",
+        "T14 source conflict created no ticket",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM tickets "
+            f"WHERE tenant_id = '{tenant_t14}' AND factory_id = '{factory_t14_a}' "
+            "AND status = 'Verified'"
+        ),
+        "1",
+        "T14 source conflict did not mutate existing tickets",
+    )
+
+    # Same event_id + same payload still replays; different payload still conflicts.
+    resp = http("POST", list_path_a, t14_create_1, token=op_t14_token)
+    replay_create = assert_applied(
+        resp, 200, t14_create_1["event_id"], True, "T14 create replay with source id"
+    )
+    CHECKS.eq(
+        replay_create["ticket"]["id"],
+        ticket_t14_1["id"],
+        "T14 create replay returns same ticket",
+    )
+    conflict_payload_14 = dict(t14_create_1, occurred_at=ts(4011))
+    resp = http("POST", list_path_a, conflict_payload_14, token=op_t14_token)
+    assert_error(
+        resp, 409, "event_id_conflict", "T14 create replay with different payload conflicts"
+    )
+
+    # Concurrent creations with the same source_submission_id and distinct event ids:
+    # exactly one succeeds, the other is a source conflict, one ticket is created.
+    conc_source = f"t14-sub-{rid}-conc"
+    conc_event_a = f"{prefix}-t14-conc-source-a"
+    conc_event_b = f"{prefix}-t14-conc-source-b"
+
+    def conc_create(event_id):
+        return http("POST", list_path_a, {
+            "event_id": event_id,
+            "asset_id": asset_t14_a2,
+            "occurred_at": ts(4060),
+            "source_submission_id": conc_source,
+        }, token=op_t14_token)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        conc_results = [
+            f.result(timeout=30)
+            for f in [pool.submit(conc_create, conc_event_a), pool.submit(conc_create, conc_event_b)]
+        ]
+    conc_ok = [r for r in conc_results if r.status == 201]
+    conc_conflicts = [r for r in conc_results if r.status == 409]
+    CHECKS.eq(len(conc_ok), 1, "T14 concurrent same-source: exactly one 201")
+    CHECKS.eq(len(conc_conflicts), 1, "T14 concurrent same-source: exactly one 409")
+    if conc_conflicts:
+        assert_error(
+            conc_conflicts[0],
+            409,
+            "source_submission_conflict",
+            "T14 concurrent same-source conflict",
+        )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM event_ledger "
+            f"WHERE tenant_id = '{tenant_t14}' AND factory_id = '{factory_t14_a}' "
+            f"AND source_submission_id = '{conc_source}'"
+        ),
+        "1",
+        "T14 concurrent same-source: one creation ledger row",
+    )
+
+    # DB-level invariants exist and reject non-monotonic timestamps.
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM pg_indexes "
+            "WHERE indexname = 'event_ledger_creation_source_uidx'"
+        ),
+        "1",
+        "T14 source-submission unique index exists",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM pg_constraint WHERE conname IN ("
+            "'tickets_updated_after_created',"
+            "'ticket_cycles_ack_after_open',"
+            "'ticket_cycles_resolve_after_ack',"
+            "'ticket_cycles_verify_after_resolve',"
+            "'ticket_cycles_ended_after_latest')"
+        ),
+        "5",
+        "T14 timestamp ordering constraints exist",
+    )
+    constraint_attempt = psql_expect_error(
+        "BEGIN; "
+        "UPDATE ticket_cycles SET acknowledged_at = opened_at - interval '1 second' "
+        f"WHERE ticket_id = '{ticket_t14_1['id']}' AND cycle_no = 1; "
+        "ROLLBACK;"
+    )
+    CHECKS.ok(
+        constraint_attempt.returncode != 0
+        and "ticket_cycles_ack_after_open" in (constraint_attempt.stderr or ""),
+        "T14 database check constraint rejects non-monotonic acknowledged_at",
+    )
+
+
 def main() -> int:
     try:
         run_suite()

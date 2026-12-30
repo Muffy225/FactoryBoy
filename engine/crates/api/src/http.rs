@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::rejection::{JsonRejection, PathRejection};
-use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode};
@@ -25,8 +25,9 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::dto::{
-    resolve_lifecycle_role, BootstrapBody, CreateActorBody, CreateAssetBody, CreateFactoryBody,
-    CreateTenantBody, CreateTicketBody, MembershipBody, TransitionBody,
+    encode_ticket_cursor, resolve_lifecycle_role, BootstrapBody, CreateActorBody, CreateAssetBody,
+    CreateFactoryBody, CreateTenantBody, CreateTicketBody, ListTicketsParams, MembershipBody,
+    TransitionBody,
 };
 
 /// Shared application state: the infrastructure store and local bootstrap secret.
@@ -97,11 +98,36 @@ where
     }
 }
 
+/// Query-string extractor mapping every rejection to `400 invalid_request`.
+pub struct ApiQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = HttpError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(ApiQuery(value)),
+            Err(rejection) => Err(HttpError(ApiError::invalid_request(format!(
+                "invalid query parameters: {}",
+                query_rejection_message(&rejection)
+            )))),
+        }
+    }
+}
+
 fn json_rejection_message(rejection: &JsonRejection) -> String {
     rejection.body_text()
 }
 
 fn path_rejection_message(rejection: &PathRejection) -> String {
+    rejection.body_text()
+}
+
+fn query_rejection_message(rejection: &QueryRejection) -> String {
     rejection.body_text()
 }
 
@@ -417,6 +443,25 @@ async fn transition_ticket(
     Ok(command_response_to_http(response))
 }
 
+async fn list_tickets(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiQuery(params): ApiQuery<ListTicketsParams>,
+) -> Result<Json<Value>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let query = params.into_query(tenant_id, factory_id)?;
+    let page = state.store.list_tickets(query).await?;
+    let next_cursor = page.next_before.as_ref().map(encode_ticket_cursor);
+    Ok(Json(json!({
+        "tickets": page.tickets,
+        "next_cursor": next_cursor
+    })))
+}
+
 async fn get_ticket(
     State(state): State<AppState>,
     actor: AuthActor,
@@ -558,7 +603,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/tickets",
-            post(create_ticket),
+            get(list_tickets).post(create_ticket),
         )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/tickets/{ticket_id}/transitions",

@@ -84,6 +84,17 @@ impl ApiError {
         )
     }
 
+    /// 409 `source_submission_conflict`: a creation event for this factory
+    /// already references the same source submission under a different event_id.
+    pub fn source_submission_conflict(source_submission_id: &str) -> Self {
+        Self::new(
+            409,
+            "source_submission_conflict",
+            "source_submission_id was already used to create a ticket in this factory",
+            json!({ "source_submission_id": source_submission_id }),
+        )
+    }
+
     /// 503 `dependency_unavailable`.
     pub fn dependency_unavailable(component: &str) -> Self {
         Self::new(
@@ -149,5 +160,16 @@ pub fn is_unique_violation(err: &sqlx::Error) -> bool {
     match err {
         sqlx::Error::Database(db_err) => db_err.code().as_deref() == Some("23505"),
         _ => false,
+    }
+}
+
+/// Returns the constraint or unique-index name for a PostgreSQL unique
+/// violation (`23505`), or `None` for other errors.
+pub fn unique_violation_constraint(err: &sqlx::Error) -> Option<&str> {
+    match err {
+        sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("23505") => {
+            db_err.constraint()
+        }
+        _ => None,
     }
 }

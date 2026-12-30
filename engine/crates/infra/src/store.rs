@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use factoryboy_core::{
-    evaluate_creation, evaluate_transition, DigestInput, EngineRequest, EventType, OperationKind,
-    RejectionKind, TicketStatus, TransitionEvaluation,
+    evaluate_creation, evaluate_transition, validate_event_time, DigestInput, EngineRequest,
+    EventType, OperationKind, RejectionKind, TicketStatus, TransitionEvaluation,
 };
 use serde_json::{json, Value};
 use sqlx::types::Json;
@@ -17,11 +17,14 @@ use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::db;
-use crate::error::{is_unique_violation, map_sqlx_error, ApiError};
+use crate::error::{
+    is_unique_violation, map_sqlx_error, unique_violation_constraint, ApiError,
+};
 use crate::models::{
     AssetRecord, CommandResponse, CreateAssetCommand, CreateFactoryCommand, CreateTenantCommand,
-    CreateTicketCommand, CycleSnapshot, FactoryRecord, OutboxEvent, TenantRecord, TicketSnapshot,
-    TimelineResponse, TransitionCommand,
+    CreateTicketCommand, CycleSnapshot, FactoryRecord, ListTicketsQuery, OutboxEvent, TenantRecord,
+    TicketCursor, TicketListPage, TicketSnapshot, TicketSummary, TimelineResponse,
+    TransitionCommand,
 };
 use crate::mongo_store::MongoStore;
 use crate::redis_store::RedisStore;
@@ -102,6 +105,31 @@ struct CycleRow {
     ended_reason: Option<String>,
 }
 
+/// Recorded timestamps of the current cycle, used to order `occurred_at`.
+#[derive(Debug, Clone, FromRow)]
+struct CycleTimesRow {
+    opened_at: DateTime<Utc>,
+    acknowledged_at: Option<DateTime<Utc>>,
+    resolved_at: Option<DateTime<Utc>>,
+    verified_at: Option<DateTime<Utc>>,
+}
+
+impl CycleTimesRow {
+    /// Latest timestamp already recorded for the cycle (always at least `opened_at`).
+    fn latest(&self) -> DateTime<Utc> {
+        [
+            Some(self.opened_at),
+            self.acknowledged_at,
+            self.resolved_at,
+            self.verified_at,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(self.opened_at)
+    }
+}
+
 #[derive(Debug, Clone, FromRow)]
 struct LedgerRow {
     payload_digest: String,
@@ -109,6 +137,9 @@ struct LedgerRow {
     error_code: Option<String>,
     result: Json<Value>,
 }
+
+/// Unique partial index that keeps one creation event per source submission.
+const CREATION_SOURCE_UNIQUE_INDEX: &str = "event_ledger_creation_source_uidx";
 
 impl EngineStore {
     /// Bundles connected PostgreSQL and Redis/Mongo adapters.
@@ -275,6 +306,7 @@ impl EngineStore {
         cmd: CreateTicketCommand,
     ) -> Result<CommandResponse, ApiError> {
         let digest = creation_digest(&cmd);
+        let received_at = Utc::now();
         if let Some(cached) = self
             .redis
             .get_event_result(&cmd.event_id, &digest)
@@ -304,6 +336,13 @@ impl EngineStore {
             return ledger_replay(&cmd.event_id, ledger, &digest);
         }
 
+        // Offline capture may be arbitrarily old, but it may not be dated
+        // beyond the allowed future clock skew.
+        if let Err(err) = validate_event_time(cmd.occurred_at, received_at, None) {
+            let _ = tx.rollback().await;
+            return Err(ApiError::invalid_request(err.message()));
+        }
+
         // New events must reference an asset in the path's tenant/factory scope.
         let asset_exists = sqlx::query_scalar::<_, i32>(
             "SELECT 1 FROM assets WHERE tenant_id = $1 AND factory_id = $2 AND id = $3",
@@ -324,7 +363,6 @@ impl EngineStore {
                 next_cycle_no,
                 ..
             } => {
-                let received_at = Utc::now();
                 let ticket_id = Uuid::new_v4();
                 let cycle_no = i32::try_from(next_cycle_no).map_err(|_| {
                     map_sqlx_error(
@@ -394,9 +432,16 @@ impl EngineStore {
                 .await;
                 if let Err(err) = ledger_insert {
                     if is_unique_violation(&err) {
+                        let constraint =
+                            unique_violation_constraint(&err).map(str::to_string);
                         let _ = tx.rollback().await;
                         return self
-                            .replay_from_pool(&cmd.event_id, &digest)
+                            .resolve_creation_ledger_conflict(
+                                &cmd.event_id,
+                                &digest,
+                                constraint.as_deref(),
+                                cmd.source_submission_id.as_deref(),
+                            )
                             .await;
                     }
                     return Err(map_sqlx_error("insert applied ledger", err));
@@ -464,6 +509,7 @@ impl EngineStore {
         cmd: TransitionCommand,
     ) -> Result<CommandResponse, ApiError> {
         let digest = transition_digest(&cmd);
+        let received_at = Utc::now();
         if let Some(cached) = self
             .redis
             .get_event_result(&cmd.event_id, &digest)
@@ -548,7 +594,6 @@ impl EngineStore {
                     current_cycle_no,
                 );
                 let body = ApiError::new(status, code, message, details).to_json();
-                let received_at = Utc::now();
                 let ledger_insert = insert_rejected_ledger(
                     &mut *tx,
                     &cmd,
@@ -581,6 +626,29 @@ impl EngineStore {
                 normalized_reason,
                 ..
             } => {
+                // A new lifecycle event may not be dated before the latest
+                // timestamp already recorded for the current cycle, nor beyond
+                // future clock skew. State rejections still take precedence and
+                // are recorded as before; a rejected time is not ledgered.
+                let cycle_times = sqlx::query_as::<_, CycleTimesRow>(
+                    "SELECT opened_at, acknowledged_at, resolved_at, verified_at \
+                     FROM ticket_cycles WHERE ticket_id = $1 AND cycle_no = $2",
+                )
+                .bind(ticket.id)
+                .bind(ticket.cycle_no)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| map_sqlx_error("load current cycle times", err))?
+                .ok_or_else(ApiError::internal_error)?;
+                if let Err(err) = validate_event_time(
+                    cmd.occurred_at,
+                    received_at,
+                    Some(cycle_times.latest()),
+                ) {
+                    let _ = tx.rollback().await;
+                    return Err(ApiError::invalid_request(err.message()));
+                }
+
                 let next_cycle_i32 =
                     i32::try_from(next_cycle_no).map_err(|_| ApiError::internal_error())?;
                 let cycle_reason = match cmd.event_type {
@@ -594,7 +662,6 @@ impl EngineStore {
                     _ => None,
                 };
                 let reason_str = cycle_reason.map(|reason| reason.as_str());
-                let received_at = Utc::now();
 
                 sqlx::query(
                     "UPDATE tickets \
@@ -814,6 +881,88 @@ impl EngineStore {
             derived: true,
             events,
         })
+    }
+
+    /// Lists tickets in one factory using a keyset cursor ordered by
+    /// `created_at DESC, id DESC`.
+    pub async fn list_tickets(
+        &self,
+        query: ListTicketsQuery,
+    ) -> Result<TicketListPage, ApiError> {
+        let limit = query.limit.clamp(1, 100);
+        let fetch_limit = i64::from(limit) + 1;
+        let status = query.status.map(|status| status.as_str().to_string());
+        let before_created_at = query.before.map(|cursor| cursor.created_at);
+        let before_id = query.before.map(|cursor| cursor.id);
+
+        let rows = sqlx::query_as::<_, TicketRow>(
+            "SELECT id, tenant_id, factory_id, asset_id, status, cycle_no, version, created_at, updated_at \
+             FROM tickets \
+             WHERE tenant_id = $1 AND factory_id = $2 \
+               AND ($3::text IS NULL OR status = $3) \
+               AND ($4::uuid IS NULL OR asset_id = $4) \
+               AND ($5::timestamptz IS NULL OR (created_at, id) < ($5, $6::uuid)) \
+             ORDER BY created_at DESC, id DESC \
+             LIMIT $7",
+        )
+        .bind(query.tenant_id)
+        .bind(query.factory_id)
+        .bind(status.as_deref())
+        .bind(query.asset_id)
+        .bind(before_created_at)
+        .bind(before_id)
+        .bind(fetch_limit)
+        .fetch_all(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("list tickets", err))?;
+
+        let keep = limit as usize;
+        let has_more = rows.len() > keep;
+        let kept = if has_more { &rows[..keep] } else { &rows[..] };
+        let tickets = kept.iter().map(ticket_summary).collect();
+        let next_before = if has_more {
+            kept.last().map(|row| TicketCursor {
+                created_at: row.created_at,
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        Ok(TicketListPage {
+            tickets,
+            next_before,
+        })
+    }
+
+    async fn resolve_creation_ledger_conflict(
+        &self,
+        event_id: &str,
+        digest: &str,
+        constraint: Option<&str>,
+        source_submission_id: Option<&str>,
+    ) -> Result<CommandResponse, ApiError> {
+        let ledger = sqlx::query_as::<_, LedgerRow>(
+            "SELECT payload_digest, outcome, error_code, result \
+             FROM event_ledger WHERE event_id = $1",
+        )
+        .bind(event_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("read event ledger after creation conflict", err))?;
+        if let Some(ledger) = ledger {
+            // A concurrent request with the same event_id may surface either
+            // the ledger primary key or the source-submission index first.
+            return ledger_replay(event_id, ledger, digest);
+        }
+        if constraint == Some(CREATION_SOURCE_UNIQUE_INDEX) {
+            let source = source_submission_id.unwrap_or("");
+            return Err(ApiError::source_submission_conflict(source));
+        }
+        tracing::error!(
+            constraint = constraint.unwrap_or("unknown"),
+            "unexpected unique violation while recording ticket creation"
+        );
+        Err(ApiError::internal_error())
     }
 
     async fn replay_from_pool(
@@ -1150,6 +1299,20 @@ async fn load_snapshot(
     ticket_id: Uuid,
 ) -> Result<Option<TicketSnapshot>, sqlx::Error> {
     load_snapshot_by_id(&mut *conn, tenant_id, factory_id, ticket_id).await
+}
+
+fn ticket_summary(ticket: &TicketRow) -> TicketSummary {
+    TicketSummary {
+        id: ticket.id.to_string(),
+        tenant_id: ticket.tenant_id.to_string(),
+        factory_id: ticket.factory_id.to_string(),
+        asset_id: ticket.asset_id.to_string(),
+        status: ticket.status.clone(),
+        cycle_no: ticket.cycle_no,
+        version: ticket.version,
+        created_at: format_ts(ticket.created_at),
+        updated_at: format_ts(ticket.updated_at),
+    }
 }
 
 fn ticket_snapshot(ticket: TicketRow, cycles: Vec<CycleRow>) -> TicketSnapshot {

@@ -19,11 +19,14 @@ pub use auth_store::{
     ActorTokenRecord, AuthenticatedActor, MembershipRecord,
 };
 pub use db::{connect as connect_postgres, run_migrations};
-pub use error::{is_unique_violation, map_sqlx_error, ApiError};
+pub use error::{
+    is_unique_violation, map_sqlx_error, unique_violation_constraint, ApiError,
+};
 pub use models::{
     AssetRecord, CommandResponse, CreateAssetCommand, CreateFactoryCommand, CreateTenantCommand,
-    CreateTicketCommand, CycleSnapshot, FactoryRecord, OutboxEvent, TenantRecord, TicketSnapshot,
-    TimelineEvent, TimelineResponse, TransitionCommand,
+    CreateTicketCommand, CycleSnapshot, FactoryRecord, ListTicketsQuery, OutboxEvent, TenantRecord,
+    TicketCursor, TicketListPage, TicketSnapshot, TicketSummary, TimelineEvent, TimelineResponse,
+    TransitionCommand,
 };
 pub use mongo_store::MongoStore;
 pub use projection::{project_pending, run_projection_worker};

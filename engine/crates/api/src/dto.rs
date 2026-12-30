@@ -8,13 +8,19 @@ use chrono::{DateTime, Utc};
 use factoryboy_core::{ActorRole, EventType, ReopenReason, TicketStatus};
 use factoryboy_infra::{
     ApiError, CreateAssetCommand, CreateFactoryCommand, CreateTenantCommand,
-    CreateTicketCommand, TransitionCommand,
+    CreateTicketCommand, ListTicketsQuery, TicketCursor, TransitionCommand,
 };
 use serde::Deserialize;
 use uuid::Uuid;
 
 const MAX_NAME_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 500;
+/// Default page size for `GET .../tickets`.
+pub const DEFAULT_TICKET_LIST_LIMIT: u32 = 50;
+/// Minimum page size for `GET .../tickets`.
+pub const MIN_TICKET_LIST_LIMIT: u32 = 1;
+/// Maximum page size for `GET .../tickets`.
+pub const MAX_TICKET_LIST_LIMIT: u32 = 100;
 
 fn trim_non_empty(raw: &str, field: &str, max_chars: usize) -> Result<String, ApiError> {
     let trimmed = raw.trim();
@@ -152,15 +158,19 @@ fn parse_actor_role(raw: &str) -> Result<ActorRole, ApiError> {
 }
 
 fn parse_ticket_status(raw: &str) -> Result<TicketStatus, ApiError> {
+    parse_ticket_status_named(raw, "expected_status")
+}
+
+fn parse_ticket_status_named(raw: &str, field: &str) -> Result<TicketStatus, ApiError> {
     match raw {
         "New" => Ok(TicketStatus::New),
         "Acknowledged" => Ok(TicketStatus::Acknowledged),
         "Resolved" => Ok(TicketStatus::Resolved),
         "Verified" => Ok(TicketStatus::Verified),
         "Reopened" => Ok(TicketStatus::Reopened),
-        _ => Err(ApiError::invalid_request(
-            "expected_status must be New, Acknowledged, Resolved, Verified, or Reopened",
-        )),
+        _ => Err(ApiError::invalid_request(format!(
+            "{field} must be New, Acknowledged, Resolved, Verified, or Reopened"
+        ))),
     }
 }
 
@@ -343,6 +353,100 @@ impl CreateTicketBody {
             )?,
         })
     }
+}
+
+/// Query parameters for `GET .../tickets`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTicketsParams {
+    /// Optional exact status filter; `Closed` is a reporting label, not a status.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Optional asset UUID filter.
+    #[serde(default)]
+    pub asset_id: Option<String>,
+    /// Optional page size (1..=100; default 50).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Optional opaque keyset cursor from a previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl ListTicketsParams {
+    /// Validates filters, limit, and cursor into a store query.
+    pub fn into_query(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<ListTicketsQuery, ApiError> {
+        let status = match self.status {
+            None => None,
+            Some(raw) => Some(parse_ticket_status_named(&raw, "status")?),
+        };
+        let asset_id = match self.asset_id {
+            None => None,
+            Some(raw) => Some(
+                Uuid::parse_str(&raw)
+                    .map_err(|_| ApiError::invalid_request("asset_id must be a UUID"))?,
+            ),
+        };
+        let limit = match self.limit {
+            None => DEFAULT_TICKET_LIST_LIMIT,
+            Some(raw) => {
+                let parsed: u64 = raw.parse().map_err(|_| {
+                    ApiError::invalid_request(format!(
+                        "limit must be an integer between {MIN_TICKET_LIST_LIMIT} and {MAX_TICKET_LIST_LIMIT}"
+                    ))
+                })?;
+                if parsed < u64::from(MIN_TICKET_LIST_LIMIT)
+                    || parsed > u64::from(MAX_TICKET_LIST_LIMIT)
+                {
+                    return Err(ApiError::invalid_request(format!(
+                        "limit must be an integer between {MIN_TICKET_LIST_LIMIT} and {MAX_TICKET_LIST_LIMIT}"
+                    )));
+                }
+                parsed as u32
+            }
+        };
+        let before = match self.cursor {
+            None => None,
+            Some(raw) => Some(parse_ticket_cursor(&raw)?),
+        };
+        Ok(ListTicketsQuery {
+            tenant_id,
+            factory_id,
+            status,
+            asset_id,
+            limit,
+            before,
+        })
+    }
+}
+
+/// Encodes a keyset cursor as an opaque URL-safe token.
+pub fn encode_ticket_cursor(cursor: &TicketCursor) -> String {
+    format!("v1.{}.{}", cursor.created_at.timestamp_micros(), cursor.id)
+}
+
+fn parse_ticket_cursor(raw: &str) -> Result<TicketCursor, ApiError> {
+    let invalid = || ApiError::invalid_request("cursor is invalid");
+    let mut parts = raw.split('.');
+    let (Some(version), Some(micros), Some(id), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return Err(invalid());
+    };
+    if version != "v1" {
+        return Err(invalid());
+    }
+    let micros: i64 = micros.parse().map_err(|_| invalid())?;
+    let created_at = DateTime::<Utc>::from_timestamp_micros(micros).ok_or_else(invalid)?;
+    let id = Uuid::parse_str(id).map_err(|_| invalid())?;
+    Ok(TicketCursor { created_at, id })
 }
 
 /// `POST .../tickets/{ticket_id}/transitions` body.

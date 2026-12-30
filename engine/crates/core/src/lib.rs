@@ -7,10 +7,14 @@
 //! follow `docs/mvp-scope.md` and `docs/architecture.md`.
 
 mod digest;
+mod event_time;
 mod transition;
 mod types;
 
 pub use digest::{normalize_occurred_at, sha256_hex, DigestInput, OperationKind};
+pub use event_time::{
+    validate_event_time, EventTimeError, MAX_EVENT_FUTURE_SKEW_SECONDS,
+};
 pub use transition::{
     creation_input, evaluate_creation, evaluate_raw, evaluate_transition, EngineRequest,
     Rejection, RejectionKind, TransitionEvaluation,
