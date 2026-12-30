@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use factoryboy_core::{
     evaluate_creation, evaluate_transition, validate_event_time, DigestInput, EngineRequest,
     EventType, OperationKind, RejectionKind, TicketStatus, TransitionEvaluation,
@@ -22,15 +22,19 @@ use crate::error::{
 };
 use crate::models::{
     AcknowledgementStats, AddHolidayCommand, AssetListPage, AssetRecord, BusinessHourEntry,
-    ClaimedNotificationRecord, CommandResponse, CreateAssetCommand, CreateFactoryCommand,
-    CreateNotificationRecipientCommand, CreateTenantCommand, CreateTicketCommand, CycleSnapshot,
-    EscalationSettingsRecord, FactoryListPage, FactoryRecord, HolidayRecord, ListAssetsQuery,
-    ListCursor, ListFactoriesQuery, ListNotificationsQuery, ListTenantsQuery, ListTicketsQuery,
-    NotificationListPage, NotificationOutboxRecord, NotificationRecipientRecord, OpenStatusCounts,
-    OpenTicketStats, OutboxEvent, RepeatBreakdownStats, ReplaceBusinessHoursCommand,
+    ClaimedNotificationRecord, CommandResponse, CompletePmItemCommand, CreateAssetCommand,
+    CreateFactoryCommand, CreateNotificationRecipientCommand, CreatePmItemCommand,
+    CreateTenantCommand, CreateTicketCommand, CycleSnapshot, DeliveryStats,
+    EscalationSettingsRecord, EscalationStats, FactoryListPage, FactoryRecord, HolidayRecord,
+    ListAssetsQuery, ListCursor, ListFactoriesQuery, ListNotificationsQuery,
+    ListOwnerSummaryDeliveriesQuery, ListPmItemsQuery, ListTenantsQuery, ListTicketsQuery,
+    NotificationListPage, NotificationOutboxRecord, NotificationRecipientRecord,
+    OpenStatusCounts, OpenTicketStats, OutboxEvent, OwnerSummaryDeliveryListPage,
+    OwnerSummaryDeliveryRecord, OwnerSummaryScheduleRecord, PmCompletionStats, PmItemListPage,
+    PmItemRecord, PmOverdueStats, RepeatBreakdownStats, ReplaceBusinessHoursCommand,
     ReportSummaryQuery, ReportSummaryRecord, ResolutionStats, TenantListPage, TenantRecord,
     TicketListPage, TicketSnapshot, TicketSummary, TimelineResponse, TransitionCommand,
-    UpsertEscalationSettingsCommand,
+    UpsertEscalationSettingsCommand, UpsertOwnerSummaryScheduleCommand,
 };
 use crate::mongo_store::MongoStore;
 use crate::redis_store::RedisStore;
@@ -198,6 +202,46 @@ struct HolidayRow {
     created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, FromRow)]
+struct PmItemRow {
+    id: Uuid,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    asset_id: Uuid,
+    description: String,
+    due_date: NaiveDate,
+    status: String,
+    completed_on: Option<NaiveDate>,
+    completed_by: Option<String>,
+    note: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct OwnerSummaryScheduleRow {
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    cadence_days: i32,
+    lookback_days: i32,
+    enabled: bool,
+    last_generated_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct OwnerSummaryDeliveryRow {
+    delivery_id: Uuid,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    generated_at: DateTime<Utc>,
+    as_of: DateTime<Utc>,
+    window_from: DateTime<Utc>,
+    lookback_days: i32,
+    summary: Json<Value>,
+}
+
 /// Claim query output: outbox columns plus the ticket's asset joined in.
 #[derive(Debug, Clone, FromRow)]
 struct ClaimedNotificationRow {
@@ -238,6 +282,19 @@ struct SummaryRow {
     repeat_count: i64,
     repeat_tickets: i64,
     repeat_assets: i64,
+    pm_overdue_count: i64,
+    pm_oldest_overdue: Option<i32>,
+    pm_due_count: i64,
+    pm_completed_count: i64,
+    pm_on_time_count: i64,
+    delivery_failed_permanent: i64,
+    delivery_retrying: i64,
+    delivery_blocked: i64,
+    delivery_unaddressed: i64,
+    delivery_recovered: i64,
+    escalations_fired: i64,
+    escalation_failed_permanent: i64,
+    escalation_recovered: i64,
 }
 
 /// Unique partial index that keeps one creation event per source submission.
@@ -1846,104 +1903,271 @@ impl EngineStore {
     /// Computes the owner-summary ticket metrics for one factory in a single
     /// PostgreSQL aggregate query (no rows are buffered in application
     /// memory, and nothing is cached in Redis).
+    /// Creates one PM checklist item linked to an asset in the factory.
+    pub async fn create_pm_item(
+        &self,
+        cmd: CreatePmItemCommand,
+    ) -> Result<PmItemRecord, ApiError> {
+        let asset_exists = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM assets WHERE tenant_id = $1 AND factory_id = $2 AND id = $3",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .bind(cmd.asset_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("check asset for PM item", err))?;
+        if asset_exists.is_none() {
+            return Err(ApiError::not_found("asset not found"));
+        }
+        let now = Utc::now();
+        let row = sqlx::query_as::<_, PmItemRow>(
+            "INSERT INTO pm_items \
+             (id, tenant_id, factory_id, asset_id, description, due_date, status, note, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, 'not_done', $7, $8, $8) \
+             RETURNING id, tenant_id, factory_id, asset_id, description, due_date, status, \
+                       completed_on, completed_by, note, created_at, updated_at",
+        )
+        .bind(Uuid::new_v4())
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .bind(cmd.asset_id)
+        .bind(&cmd.description)
+        .bind(cmd.due_date)
+        .bind(&cmd.note)
+        .bind(now)
+        .fetch_one(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("create PM item", err))?;
+        Ok(pm_item_record(row))
+    }
+
+    /// Lists PM items in one factory, optionally filtered by status/overdue
+    /// (evaluated against today in the factory timezone) and asset.
+    pub async fn list_pm_items(
+        &self,
+        query: ListPmItemsQuery,
+    ) -> Result<PmItemListPage, ApiError> {
+        let limit = query.limit.clamp(1, 100);
+        let fetch_limit = i64::from(limit) + 1;
+        let before_created_at = query.before.map(|cursor| cursor.created_at);
+        let before_id = query.before.map(|cursor| cursor.id);
+        let now = Utc::now();
+        let rows = sqlx::query_as::<_, PmItemRow>(
+            "SELECT p.id, p.tenant_id, p.factory_id, p.asset_id, p.description, p.due_date, \
+                    p.status, p.completed_on, p.completed_by, p.note, p.created_at, p.updated_at \
+             FROM pm_items p \
+             JOIN factories f ON f.tenant_id = p.tenant_id AND f.id = p.factory_id \
+             LEFT JOIN pg_timezone_names tz ON tz.name = f.timezone \
+             WHERE p.tenant_id = $1 AND p.factory_id = $2 \
+               AND ($3::text IS NULL \
+                    OR ($3 = 'not_done' AND p.status = 'not_done') \
+                    OR ($3 = 'done' AND p.status = 'done') \
+                    OR ($3 = 'overdue' AND p.status = 'not_done' \
+                        AND tz.name IS NOT NULL \
+                        AND p.due_date < ($5::timestamptz AT TIME ZONE tz.name)::date)) \
+               AND ($4::uuid IS NULL OR p.asset_id = $4) \
+               AND ($6::timestamptz IS NULL OR (p.created_at, p.id) < ($6, $7::uuid)) \
+             ORDER BY p.created_at DESC, p.id DESC \
+             LIMIT $8",
+        )
+        .bind(query.tenant_id)
+        .bind(query.factory_id)
+        .bind(query.status.as_deref())
+        .bind(query.asset_id)
+        .bind(now)
+        .bind(before_created_at)
+        .bind(before_id)
+        .bind(fetch_limit)
+        .fetch_all(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("list PM items", err))?;
+
+        let keep = limit as usize;
+        let has_more = rows.len() > keep;
+        let kept = if has_more { &rows[..keep] } else { &rows[..] };
+        let next_before = if has_more {
+            kept.last().map(|row| ListCursor {
+                created_at: row.created_at,
+                id: row.id,
+            })
+        } else {
+            None
+        };
+        Ok(PmItemListPage {
+            items: kept.iter().cloned().map(pm_item_record).collect(),
+            next_before,
+        })
+    }
+
+    /// Marks one incomplete PM item done with completion date and completer;
+    /// completing an already complete item is a conflict.
+    pub async fn complete_pm_item(
+        &self,
+        cmd: CompletePmItemCommand,
+    ) -> Result<PmItemRecord, ApiError> {
+        let mut tx = self
+            .pg
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_error("begin complete PM item transaction", err))?;
+        let current = sqlx::query_scalar::<_, String>(
+            "SELECT status FROM pm_items \
+             WHERE tenant_id = $1 AND factory_id = $2 AND id = $3 \
+             FOR UPDATE",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .bind(cmd.pm_item_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_error("lock PM item", err))?;
+        match current.as_deref() {
+            None => return Err(ApiError::not_found("PM item not found")),
+            Some("done") => {
+                return Err(ApiError::pm_item_conflict(&cmd.pm_item_id.to_string()))
+            }
+            Some(_) => {}
+        }
+        let row = sqlx::query_as::<_, PmItemRow>(
+            "UPDATE pm_items \
+             SET status = 'done', completed_on = $4, completed_by = $5, \
+                 note = COALESCE($6, note), updated_at = $7 \
+             WHERE tenant_id = $1 AND factory_id = $2 AND id = $3 \
+             RETURNING id, tenant_id, factory_id, asset_id, description, due_date, status, \
+                       completed_on, completed_by, note, created_at, updated_at",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .bind(cmd.pm_item_id)
+        .bind(cmd.completed_on)
+        .bind(&cmd.completed_by)
+        .bind(cmd.note.as_deref())
+        .bind(Utc::now())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_error("complete PM item", err))?;
+        tx.commit()
+            .await
+            .map_err(|err| map_sqlx_error("commit complete PM item", err))?;
+        Ok(pm_item_record(row))
+    }
+
+    /// Reads the per-factory owner-summary cadence schedule, when configured.
+    pub async fn get_owner_summary_schedule(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<Option<OwnerSummaryScheduleRecord>, ApiError> {
+        let row = sqlx::query_as::<_, OwnerSummaryScheduleRow>(
+            "SELECT tenant_id, factory_id, cadence_days, lookback_days, enabled, \
+                    last_generated_at, created_at, updated_at \
+             FROM owner_summary_schedules \
+             WHERE tenant_id = $1 AND factory_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("get owner summary schedule", err))?;
+        Ok(row.map(owner_summary_schedule_record))
+    }
+
+    /// Inserts or updates the per-factory owner-summary cadence schedule.
+    pub async fn upsert_owner_summary_schedule(
+        &self,
+        cmd: UpsertOwnerSummaryScheduleCommand,
+    ) -> Result<OwnerSummaryScheduleRecord, ApiError> {
+        let factory_exists = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM factories WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("check factory existence", err))?;
+        if factory_exists.is_none() {
+            return Err(ApiError::not_found("factory not found"));
+        }
+        let now = Utc::now();
+        let row = sqlx::query_as::<_, OwnerSummaryScheduleRow>(
+            "INSERT INTO owner_summary_schedules \
+             (tenant_id, factory_id, cadence_days, lookback_days, enabled, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6) \
+             ON CONFLICT (tenant_id, factory_id) DO UPDATE SET \
+                 cadence_days = EXCLUDED.cadence_days, \
+                 lookback_days = EXCLUDED.lookback_days, \
+                 enabled = EXCLUDED.enabled, \
+                 updated_at = EXCLUDED.updated_at \
+             RETURNING tenant_id, factory_id, cadence_days, lookback_days, enabled, \
+                       last_generated_at, created_at, updated_at",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .bind(cmd.cadence_days)
+        .bind(cmd.lookback_days)
+        .bind(cmd.enabled)
+        .bind(now)
+        .fetch_one(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("upsert owner summary schedule", err))?;
+        Ok(owner_summary_schedule_record(row))
+    }
+
+    /// Lists persisted owner-summary deliveries newest first with keyset paging.
+    pub async fn list_owner_summary_deliveries(
+        &self,
+        query: ListOwnerSummaryDeliveriesQuery,
+    ) -> Result<OwnerSummaryDeliveryListPage, ApiError> {
+        let limit = query.limit.clamp(1, 100);
+        let fetch_limit = i64::from(limit) + 1;
+        let before_generated_at = query.before.map(|cursor| cursor.created_at);
+        let before_id = query.before.map(|cursor| cursor.id);
+        let rows = sqlx::query_as::<_, OwnerSummaryDeliveryRow>(
+            "SELECT delivery_id, tenant_id, factory_id, generated_at, as_of, \
+                    window_from, lookback_days, summary \
+             FROM owner_summary_deliveries \
+             WHERE tenant_id = $1 AND factory_id = $2 \
+               AND ($3::timestamptz IS NULL \
+                    OR (generated_at, delivery_id) < ($3, $4::uuid)) \
+             ORDER BY generated_at DESC, delivery_id DESC \
+             LIMIT $5",
+        )
+        .bind(query.tenant_id)
+        .bind(query.factory_id)
+        .bind(before_generated_at)
+        .bind(before_id)
+        .bind(fetch_limit)
+        .fetch_all(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("list owner summary deliveries", err))?;
+
+        let keep = limit as usize;
+        let has_more = rows.len() > keep;
+        let kept = if has_more { &rows[..keep] } else { &rows[..] };
+        let next_before = if has_more {
+            kept.last().map(|row| ListCursor {
+                created_at: row.generated_at,
+                id: row.delivery_id,
+            })
+        } else {
+            None
+        };
+        let mut deliveries = Vec::with_capacity(kept.len());
+        for row in kept.iter().cloned() {
+            deliveries.push(owner_summary_delivery_record(row)?);
+        }
+        Ok(OwnerSummaryDeliveryListPage {
+            deliveries,
+            next_before,
+        })
+    }
+
     pub async fn report_summary(
         &self,
         query: ReportSummaryQuery,
     ) -> Result<ReportSummaryRecord, ApiError> {
-        let window_from =
-            query.as_of - chrono::Duration::days(i64::from(query.lookback_days));
-        let row = sqlx::query_as::<_, SummaryRow>(
-            "WITH scoped AS ( \
-                 SELECT id AS ticket_id, asset_id, status, cycle_no \
-                 FROM tickets WHERE tenant_id = $1 AND factory_id = $2 \
-             ), window_cycles AS ( \
-                 SELECT tc.ticket_id, tc.opened_at, tc.acknowledged_at, tc.resolved_at, s.asset_id \
-                 FROM ticket_cycles tc JOIN scoped s ON s.ticket_id = tc.ticket_id \
-                 WHERE tc.opened_at >= $3 AND tc.opened_at <= $4 \
-             ), current_cycles AS ( \
-                 SELECT s.status, tc.opened_at, tc.acknowledged_at \
-                 FROM scoped s \
-                 JOIN ticket_cycles tc ON tc.ticket_id = s.ticket_id AND tc.cycle_no = s.cycle_no \
-             ), open_agg AS ( \
-                 SELECT \
-                     count(*) FILTER (WHERE status <> 'Verified') AS open_count, \
-                     percentile_cont(0.5) WITHIN GROUP ( \
-                         ORDER BY EXTRACT(EPOCH FROM ($4::timestamptz - opened_at))::double precision \
-                     ) FILTER (WHERE status <> 'Verified') AS open_median, \
-                     (max(EXTRACT(EPOCH FROM ($4::timestamptz - opened_at))) \
-                         FILTER (WHERE status <> 'Verified'))::bigint AS open_oldest, \
-                     count(*) FILTER (WHERE status = 'New') AS n_new, \
-                     count(*) FILTER (WHERE status = 'Acknowledged') AS n_acknowledged, \
-                     count(*) FILTER (WHERE status = 'Resolved') AS n_resolved, \
-                     count(*) FILTER (WHERE status = 'Reopened') AS n_reopened, \
-                     count(*) FILTER (WHERE status = 'Verified') AS n_verified, \
-                     count(*) FILTER (WHERE acknowledged_at IS NULL) AS unacknowledged \
-                 FROM current_cycles \
-             ), first_open AS ( \
-                 SELECT asset_id, MIN(opened_at) AS first_open \
-                 FROM window_cycles GROUP BY asset_id \
-             ), repeat_cycles AS ( \
-                 SELECT wc.ticket_id, wc.asset_id \
-                 FROM window_cycles wc JOIN first_open fo ON fo.asset_id = wc.asset_id \
-                 WHERE wc.opened_at > fo.first_open \
-             ) \
-             SELECT \
-                 (SELECT count(*) FROM window_cycles WHERE acknowledged_at IS NOT NULL) AS ack_count, \
-                 (SELECT percentile_cont(0.5) WITHIN GROUP ( \
-                     ORDER BY EXTRACT(EPOCH FROM (acknowledged_at - opened_at))::double precision \
-                 ) FROM window_cycles WHERE acknowledged_at IS NOT NULL) AS ack_median, \
-                 (SELECT count(*) FROM window_cycles WHERE resolved_at IS NOT NULL) AS res_count, \
-                 (SELECT percentile_cont(0.5) WITHIN GROUP ( \
-                     ORDER BY EXTRACT(EPOCH FROM (resolved_at - opened_at))::double precision \
-                 ) FROM window_cycles WHERE resolved_at IS NOT NULL) AS res_median, \
-                 o.open_count, o.open_median, o.open_oldest, \
-                 o.n_new, o.n_acknowledged, o.n_resolved, o.n_reopened, o.n_verified, \
-                 o.unacknowledged, \
-                 (SELECT count(*) FROM repeat_cycles) AS repeat_count, \
-                 (SELECT count(DISTINCT ticket_id) FROM repeat_cycles) AS repeat_tickets, \
-                 (SELECT count(DISTINCT asset_id) FROM repeat_cycles) AS repeat_assets \
-             FROM open_agg o",
-        )
-        .bind(query.tenant_id)
-        .bind(query.factory_id)
-        .bind(window_from)
-        .bind(query.as_of)
-        .fetch_one(&self.pg)
-        .await
-        .map_err(|err| map_sqlx_error("report summary", err))?;
-        Ok(ReportSummaryRecord {
-            tenant_id: query.tenant_id.to_string(),
-            factory_id: query.factory_id.to_string(),
-            as_of: format_ts(query.as_of),
-            lookback_days: query.lookback_days,
-            window_from: format_ts(window_from),
-            acknowledgement_time_seconds: AcknowledgementStats {
-                count: row.ack_count,
-                median_seconds: row.ack_median,
-                unacknowledged_cycles: row.unacknowledged,
-            },
-            resolution_time_seconds: ResolutionStats {
-                count: row.res_count,
-                median_seconds: row.res_median,
-            },
-            open_tickets: OpenTicketStats {
-                count: row.open_count,
-                median_age_seconds: row.open_median,
-                oldest_age_seconds: row.open_oldest,
-                by_status: OpenStatusCounts {
-                    new: row.n_new,
-                    acknowledged: row.n_acknowledged,
-                    resolved: row.n_resolved,
-                    reopened: row.n_reopened,
-                },
-            },
-            closed_tickets: row.n_verified,
-            repeat_breakdowns: RepeatBreakdownStats {
-                count: row.repeat_count,
-                affected_tickets: row.repeat_tickets,
-                affected_assets: row.repeat_assets,
-            },
-        })
+        compute_report_summary(&self.pg, &query).await
     }
 
     async fn resolve_creation_ledger_conflict(
@@ -1993,6 +2217,191 @@ impl EngineStore {
         .ok_or_else(ApiError::internal_error)?;
         ledger_replay(event_id, ledger, digest)
     }
+}
+
+/// Computes the owner-summary read model for one factory in PostgreSQL.
+/// Shared by the HTTP read and the cadence worker that persists deliveries.
+pub(crate) async fn compute_report_summary(
+    pool: &PgPool,
+    query: &ReportSummaryQuery,
+) -> Result<ReportSummaryRecord, ApiError> {
+    let window_from = query.as_of - chrono::Duration::days(i64::from(query.lookback_days));
+    let row = sqlx::query_as::<_, SummaryRow>(
+        "WITH scoped AS ( \
+             SELECT id AS ticket_id, asset_id, status, cycle_no \
+             FROM tickets WHERE tenant_id = $1 AND factory_id = $2 \
+         ), window_cycles AS ( \
+             SELECT tc.ticket_id, tc.opened_at, tc.acknowledged_at, tc.resolved_at, s.asset_id \
+             FROM ticket_cycles tc JOIN scoped s ON s.ticket_id = tc.ticket_id \
+             WHERE tc.opened_at >= $3 AND tc.opened_at <= $4 \
+         ), current_cycles AS ( \
+             SELECT s.status, tc.opened_at, tc.acknowledged_at \
+             FROM scoped s \
+             JOIN ticket_cycles tc ON tc.ticket_id = s.ticket_id AND tc.cycle_no = s.cycle_no \
+         ), open_agg AS ( \
+             SELECT \
+                 count(*) FILTER (WHERE status <> 'Verified') AS open_count, \
+                 percentile_cont(0.5) WITHIN GROUP ( \
+                     ORDER BY EXTRACT(EPOCH FROM ($4::timestamptz - opened_at))::double precision \
+                 ) FILTER (WHERE status <> 'Verified') AS open_median, \
+                 (max(EXTRACT(EPOCH FROM ($4::timestamptz - opened_at))) \
+                     FILTER (WHERE status <> 'Verified'))::bigint AS open_oldest, \
+                 count(*) FILTER (WHERE status = 'New') AS n_new, \
+                 count(*) FILTER (WHERE status = 'Acknowledged') AS n_acknowledged, \
+                 count(*) FILTER (WHERE status = 'Resolved') AS n_resolved, \
+                 count(*) FILTER (WHERE status = 'Reopened') AS n_reopened, \
+                 count(*) FILTER (WHERE status = 'Verified') AS n_verified, \
+                 count(*) FILTER (WHERE acknowledged_at IS NULL) AS unacknowledged \
+             FROM current_cycles \
+         ), first_open AS ( \
+             SELECT asset_id, MIN(opened_at) AS first_open \
+             FROM window_cycles GROUP BY asset_id \
+         ), repeat_cycles AS ( \
+             SELECT wc.ticket_id, wc.asset_id \
+             FROM window_cycles wc JOIN first_open fo ON fo.asset_id = wc.asset_id \
+             WHERE wc.opened_at > fo.first_open \
+         ), local_ctx AS ( \
+             SELECT ($4::timestamptz AT TIME ZONE tz.name)::date AS local_today, \
+                    ($3::timestamptz AT TIME ZONE tz.name)::date AS window_from_local \
+             FROM factories f \
+             JOIN pg_timezone_names tz ON tz.name = f.timezone \
+             WHERE f.tenant_id = $1 AND f.id = $2 \
+         ), pm_overdue AS ( \
+             SELECT count(*) FILTER (WHERE p.status = 'not_done' AND p.due_date < c.local_today) AS pm_overdue_count, \
+                    (max(c.local_today - p.due_date) \
+                        FILTER (WHERE p.status = 'not_done' AND p.due_date < c.local_today))::integer AS pm_oldest_overdue \
+             FROM pm_items p CROSS JOIN local_ctx c \
+             WHERE p.tenant_id = $1 AND p.factory_id = $2 \
+         ), pm_window AS ( \
+             SELECT count(*) AS pm_due_count, \
+                    count(*) FILTER (WHERE p.status = 'done') AS pm_completed_count, \
+                    count(*) FILTER (WHERE p.status = 'done' AND p.completed_on <= p.due_date) AS pm_on_time_count \
+             FROM pm_items p CROSS JOIN local_ctx c \
+             WHERE p.tenant_id = $1 AND p.factory_id = $2 \
+               AND p.due_date >= c.window_from_local AND p.due_date <= c.local_today \
+         ), delivery_agg AS ( \
+             SELECT \
+                 count(*) FILTER (WHERE state = 'failed_permanent') AS delivery_failed_permanent, \
+                 count(*) FILTER (WHERE state IN ('pending', 'retry_scheduled', 'claimed') \
+                                     AND attempt_count > 0) AS delivery_retrying, \
+                 count(*) FILTER (WHERE state = 'blocked') AS delivery_blocked, \
+                 count(*) FILTER (WHERE recipient = '') AS delivery_unaddressed, \
+                 count(*) FILTER (WHERE state = 'sent' AND attempt_count > 1) AS delivery_recovered, \
+                 count(*) FILTER (WHERE purpose = 'escalation' AND state = 'failed_permanent') AS escalation_failed_permanent, \
+                 count(*) FILTER (WHERE purpose = 'escalation' AND state = 'sent' \
+                                     AND attempt_count > 1) AS escalation_recovered \
+             FROM notification_outbox \
+             WHERE tenant_id = $1 AND factory_id = $2 \
+               AND created_at >= $3 AND created_at <= $4 \
+         ), escalation_agg AS ( \
+             SELECT count(*) AS escalations_fired \
+             FROM escalation_firings \
+             WHERE tenant_id = $1 AND factory_id = $2 \
+               AND fired_at >= $3 AND fired_at <= $4 \
+         ) \
+         SELECT \
+             (SELECT count(*) FROM window_cycles WHERE acknowledged_at IS NOT NULL) AS ack_count, \
+             (SELECT percentile_cont(0.5) WITHIN GROUP ( \
+                 ORDER BY EXTRACT(EPOCH FROM (acknowledged_at - opened_at))::double precision \
+             ) FROM window_cycles WHERE acknowledged_at IS NOT NULL) AS ack_median, \
+             (SELECT count(*) FROM window_cycles WHERE resolved_at IS NOT NULL) AS res_count, \
+             (SELECT percentile_cont(0.5) WITHIN GROUP ( \
+                 ORDER BY EXTRACT(EPOCH FROM (resolved_at - opened_at))::double precision \
+             ) FROM window_cycles WHERE resolved_at IS NOT NULL) AS res_median, \
+             o.open_count, o.open_median, o.open_oldest, \
+             o.n_new, o.n_acknowledged, o.n_resolved, o.n_reopened, o.n_verified, \
+             o.unacknowledged, \
+             (SELECT count(*) FROM repeat_cycles) AS repeat_count, \
+             (SELECT count(DISTINCT ticket_id) FROM repeat_cycles) AS repeat_tickets, \
+             (SELECT count(DISTINCT asset_id) FROM repeat_cycles) AS repeat_assets, \
+             (SELECT pm_overdue_count FROM pm_overdue) AS pm_overdue_count, \
+             (SELECT pm_oldest_overdue FROM pm_overdue) AS pm_oldest_overdue, \
+             (SELECT pm_due_count FROM pm_window) AS pm_due_count, \
+             (SELECT pm_completed_count FROM pm_window) AS pm_completed_count, \
+             (SELECT pm_on_time_count FROM pm_window) AS pm_on_time_count, \
+             (SELECT delivery_failed_permanent FROM delivery_agg) AS delivery_failed_permanent, \
+             (SELECT delivery_retrying FROM delivery_agg) AS delivery_retrying, \
+             (SELECT delivery_blocked FROM delivery_agg) AS delivery_blocked, \
+             (SELECT delivery_unaddressed FROM delivery_agg) AS delivery_unaddressed, \
+             (SELECT delivery_recovered FROM delivery_agg) AS delivery_recovered, \
+             (SELECT escalations_fired FROM escalation_agg) AS escalations_fired, \
+             (SELECT escalation_failed_permanent FROM delivery_agg) AS escalation_failed_permanent, \
+             (SELECT escalation_recovered FROM delivery_agg) AS escalation_recovered \
+         FROM open_agg o",
+    )
+    .bind(query.tenant_id)
+    .bind(query.factory_id)
+    .bind(window_from)
+    .bind(query.as_of)
+    .fetch_one(pool)
+    .await
+    .map_err(|err| map_sqlx_error("report summary", err))?;
+    let completion_rate = if row.pm_due_count > 0 {
+        Some(row.pm_completed_count as f64 / row.pm_due_count as f64)
+    } else {
+        None
+    };
+    let on_time_rate = if row.pm_completed_count > 0 {
+        Some(row.pm_on_time_count as f64 / row.pm_completed_count as f64)
+    } else {
+        None
+    };
+    Ok(ReportSummaryRecord {
+        tenant_id: query.tenant_id.to_string(),
+        factory_id: query.factory_id.to_string(),
+        as_of: format_ts(query.as_of),
+        lookback_days: query.lookback_days,
+        window_from: format_ts(window_from),
+        acknowledgement_time_seconds: AcknowledgementStats {
+            count: row.ack_count,
+            median_seconds: row.ack_median,
+            unacknowledged_cycles: row.unacknowledged,
+        },
+        resolution_time_seconds: ResolutionStats {
+            count: row.res_count,
+            median_seconds: row.res_median,
+        },
+        open_tickets: OpenTicketStats {
+            count: row.open_count,
+            median_age_seconds: row.open_median,
+            oldest_age_seconds: row.open_oldest,
+            by_status: OpenStatusCounts {
+                new: row.n_new,
+                acknowledged: row.n_acknowledged,
+                resolved: row.n_resolved,
+                reopened: row.n_reopened,
+            },
+        },
+        closed_tickets: row.n_verified,
+        repeat_breakdowns: RepeatBreakdownStats {
+            count: row.repeat_count,
+            affected_tickets: row.repeat_tickets,
+            affected_assets: row.repeat_assets,
+        },
+        pm_overdue: PmOverdueStats {
+            count: row.pm_overdue_count,
+            oldest_days_overdue: row.pm_oldest_overdue,
+        },
+        pm_completion: PmCompletionStats {
+            due_count: row.pm_due_count,
+            completed_count: row.pm_completed_count,
+            on_time_completed_count: row.pm_on_time_count,
+            completion_rate,
+            on_time_rate,
+        },
+        delivery: DeliveryStats {
+            failed_permanent: row.delivery_failed_permanent,
+            retrying: row.delivery_retrying,
+            blocked: row.delivery_blocked,
+            unaddressed: row.delivery_unaddressed,
+            recovered: row.delivery_recovered,
+        },
+        escalations: EscalationStats {
+            fired: row.escalations_fired,
+            failed_permanent: row.escalation_failed_permanent,
+            recovered: row.escalation_recovered,
+        },
+    })
 }
 
 fn creation_digest(cmd: &CreateTicketCommand) -> String {
@@ -2480,6 +2889,55 @@ fn escalation_settings_record(row: EscalationSettingsRow) -> EscalationSettingsR
         created_at: format_ts(row.created_at),
         updated_at: format_ts(row.updated_at),
     }
+}
+
+fn pm_item_record(row: PmItemRow) -> PmItemRecord {
+    PmItemRecord {
+        id: row.id.to_string(),
+        tenant_id: row.tenant_id.to_string(),
+        factory_id: row.factory_id.to_string(),
+        asset_id: row.asset_id.to_string(),
+        description: row.description,
+        due_date: row.due_date.format("%Y-%m-%d").to_string(),
+        status: row.status,
+        completed_on: row.completed_on.map(|date| date.format("%Y-%m-%d").to_string()),
+        completed_by: row.completed_by,
+        note: row.note,
+        created_at: format_ts(row.created_at),
+        updated_at: format_ts(row.updated_at),
+    }
+}
+
+fn owner_summary_schedule_record(row: OwnerSummaryScheduleRow) -> OwnerSummaryScheduleRecord {
+    OwnerSummaryScheduleRecord {
+        tenant_id: row.tenant_id.to_string(),
+        factory_id: row.factory_id.to_string(),
+        cadence_days: row.cadence_days,
+        lookback_days: row.lookback_days,
+        enabled: row.enabled,
+        last_generated_at: row.last_generated_at.map(format_ts),
+        created_at: format_ts(row.created_at),
+        updated_at: format_ts(row.updated_at),
+    }
+}
+
+fn owner_summary_delivery_record(
+    row: OwnerSummaryDeliveryRow,
+) -> Result<OwnerSummaryDeliveryRecord, ApiError> {
+    let summary: ReportSummaryRecord = serde_json::from_value(row.summary.0).map_err(|err| {
+        tracing::error!(error = %err, "stored owner-summary delivery payload is invalid");
+        ApiError::internal_error()
+    })?;
+    Ok(OwnerSummaryDeliveryRecord {
+        delivery_id: row.delivery_id.to_string(),
+        tenant_id: row.tenant_id.to_string(),
+        factory_id: row.factory_id.to_string(),
+        generated_at: format_ts(row.generated_at),
+        as_of: format_ts(row.as_of),
+        window_from: format_ts(row.window_from),
+        lookback_days: row.lookback_days as u32,
+        summary,
+    })
 }
 
 fn holiday_record(row: HolidayRow) -> HolidayRecord {

@@ -116,6 +116,16 @@ impl ApiError {
         )
     }
 
+    /// 409 `pm_item_conflict`: a PM item was already completed.
+    pub fn pm_item_conflict(pm_item_id: &str) -> Self {
+        Self::new(
+            409,
+            "pm_item_conflict",
+            "PM item is already complete",
+            json!({ "pm_item_id": pm_item_id }),
+        )
+    }
+
     /// 409 `dispatch_conflict`: a dispatch outcome was recorded for a row
     /// that is not currently leased (`claimed`) to the caller.
     pub fn dispatch_conflict(outbox_id: &str) -> Self {

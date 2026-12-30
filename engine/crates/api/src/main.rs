@@ -96,6 +96,10 @@ async fn run_server() -> Result<(), String> {
         pg.clone(),
         config.escalation_poll_ms,
     ));
+    let summary_worker = tokio::spawn(factoryboy_infra::run_owner_summary_worker(
+        pg.clone(),
+        config.summary_poll_ms,
+    ));
 
     let listener = tokio::net::TcpListener::bind(&config.http_addr)
         .await
@@ -112,6 +116,7 @@ async fn run_server() -> Result<(), String> {
         .await;
     worker.abort();
     escalation_worker.abort();
+    summary_worker.abort();
     serve_result.map_err(|err| format!("HTTP server error: {err}"))
 }
 

@@ -7,11 +7,12 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use factoryboy_core::{ActorRole, EventType, ReopenReason, TicketStatus};
 use factoryboy_infra::{
-    ApiError, AddHolidayCommand, BusinessHourEntry, CreateAssetCommand, CreateFactoryCommand,
-    CreateNotificationRecipientCommand, CreateTenantCommand, CreateTicketCommand,
-    ListAssetsQuery, ListCursor, ListFactoriesQuery, ListNotificationsQuery, ListTenantsQuery,
+    ApiError, AddHolidayCommand, BusinessHourEntry, CompletePmItemCommand, CreateAssetCommand,
+    CreateFactoryCommand, CreateNotificationRecipientCommand, CreatePmItemCommand,
+    CreateTenantCommand, CreateTicketCommand, ListAssetsQuery, ListCursor, ListFactoriesQuery,
+    ListNotificationsQuery, ListOwnerSummaryDeliveriesQuery, ListPmItemsQuery, ListTenantsQuery,
     ListTicketsQuery, ReplaceBusinessHoursCommand, ReportSummaryQuery, TransitionCommand,
-    UpsertEscalationSettingsCommand,
+    UpsertEscalationSettingsCommand, UpsertOwnerSummaryScheduleCommand,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -928,6 +929,219 @@ fn trim_optional(
             }
             Ok(trimmed.to_string())
         }
+    }
+}
+
+/// Strict date parser for PM and schedule dates (YYYY-MM-DD).
+fn parse_iso_date(raw: &str, field: &str) -> Result<NaiveDate, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 10 {
+        return Err(ApiError::invalid_request(format!(
+            "{field} must be a strict YYYY-MM-DD date"
+        )));
+    }
+    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| {
+        ApiError::invalid_request(format!("{field} must be a strict YYYY-MM-DD date"))
+    })
+}
+
+fn trim_person_ref(raw: &str, field: &str) -> Result<String, ApiError> {
+    let trimmed = trim_non_empty(raw, field, MAX_NAME_CHARS)?;
+    if trimmed.chars().any(char::is_control) {
+        return Err(ApiError::invalid_request(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// `POST .../pm-items` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePmItemBody {
+    /// Asset UUID the checklist item belongs to.
+    pub asset_id: String,
+    /// Checklist item description.
+    pub description: String,
+    /// Manually set due date (YYYY-MM-DD).
+    pub due_date: String,
+    /// Optional note.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl CreatePmItemBody {
+    /// Validates into a create-PM-item command.
+    pub fn into_command(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<CreatePmItemCommand, ApiError> {
+        let asset_id = Uuid::parse_str(&self.asset_id)
+            .map_err(|_| ApiError::invalid_request("asset_id must be a UUID"))?;
+        Ok(CreatePmItemCommand {
+            tenant_id,
+            factory_id,
+            asset_id,
+            description: trim_non_empty(&self.description, "description", MAX_NAME_CHARS)?,
+            due_date: parse_iso_date(&self.due_date, "due_date")?,
+            note: trim_optional(&self.note, "note", MAX_DESCRIPTION_CHARS)?,
+        })
+    }
+}
+
+/// `POST .../pm-items/{pm_item_id}/complete` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletePmItemBody {
+    /// Completion date (YYYY-MM-DD).
+    pub completed_on: String,
+    /// Person/actor reference who completed the item.
+    pub completed_by: String,
+    /// Optional replacement note.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl CompletePmItemBody {
+    /// Validates into a complete-PM-item command.
+    pub fn into_command(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+        pm_item_id: Uuid,
+    ) -> Result<CompletePmItemCommand, ApiError> {
+        let note = match self.note {
+            None => None,
+            Some(raw) => Some(trim_optional(&Some(raw), "note", MAX_DESCRIPTION_CHARS)?),
+        };
+        Ok(CompletePmItemCommand {
+            tenant_id,
+            factory_id,
+            pm_item_id,
+            completed_on: parse_iso_date(&self.completed_on, "completed_on")?,
+            completed_by: trim_person_ref(&self.completed_by, "completed_by")?,
+            note,
+        })
+    }
+}
+
+/// Query parameters for `GET .../pm-items`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListPmItemsParams {
+    /// Optional status/overdue filter: not_done, done, or overdue.
+    #[serde(default)]
+    pub status: Option<String>,
+    /// Optional asset UUID filter.
+    #[serde(default)]
+    pub asset_id: Option<String>,
+    /// Optional page size (1..=100; default 50).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Optional opaque keyset cursor.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl ListPmItemsParams {
+    /// Validates filters into a PM-item list query.
+    pub fn into_query(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<ListPmItemsQuery, ApiError> {
+        let status = match self.status.as_deref() {
+            None => None,
+            Some(value @ ("not_done" | "done" | "overdue")) => Some(value.to_string()),
+            Some(_) => {
+                return Err(ApiError::invalid_request(
+                    "status must be not_done, done, or overdue",
+                ))
+            }
+        };
+        let asset_id = match self.asset_id {
+            None => None,
+            Some(raw) => Some(
+                Uuid::parse_str(&raw)
+                    .map_err(|_| ApiError::invalid_request("asset_id must be a UUID"))?,
+            ),
+        };
+        Ok(ListPmItemsQuery {
+            tenant_id,
+            factory_id,
+            status,
+            asset_id,
+            limit: parse_list_limit(self.limit)?,
+            before: parse_list_cursor(self.cursor)?,
+        })
+    }
+}
+
+/// `PUT .../reports/summary/schedule` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertOwnerSummaryScheduleBody {
+    /// Days between assembled deliveries (1..=90).
+    pub cadence_days: i64,
+    /// Reporting lookback window in days (1..=3650).
+    pub lookback_days: i64,
+    /// Whether the cadence worker generates deliveries.
+    pub enabled: bool,
+}
+
+impl UpsertOwnerSummaryScheduleBody {
+    /// Validates into an upsert-schedule command.
+    pub fn into_command(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<UpsertOwnerSummaryScheduleCommand, ApiError> {
+        if !(1..=90).contains(&self.cadence_days) {
+            return Err(ApiError::invalid_request(
+                "cadence_days must be an integer between 1 and 90",
+            ));
+        }
+        if !(1..=3650).contains(&self.lookback_days) {
+            return Err(ApiError::invalid_request(
+                "lookback_days must be an integer between 1 and 3650",
+            ));
+        }
+        Ok(UpsertOwnerSummaryScheduleCommand {
+            tenant_id,
+            factory_id,
+            cadence_days: self.cadence_days as i32,
+            lookback_days: self.lookback_days as i32,
+            enabled: self.enabled,
+        })
+    }
+}
+
+/// Query parameters for `GET .../reports/summary/deliveries`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListOwnerSummaryDeliveriesParams {
+    /// Optional page size (1..=100; default 20).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Optional opaque keyset cursor.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl ListOwnerSummaryDeliveriesParams {
+    /// Validates paging into a delivery-list query.
+    pub fn into_query(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<ListOwnerSummaryDeliveriesQuery, ApiError> {
+        Ok(ListOwnerSummaryDeliveriesQuery {
+            tenant_id,
+            factory_id,
+            limit: parse_list_limit(self.limit)?,
+            before: parse_list_cursor(self.cursor)?,
+        })
     }
 }
 

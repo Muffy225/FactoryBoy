@@ -18,8 +18,9 @@ use factoryboy_infra::{
     bootstrap_admin, constant_time_eq, create_actor, factory_exists, remove_membership,
     revoke_actor_tokens, rotate_actor_token, ApiError, AssetRecord, AuthenticatedActor,
     CommandResponse, EngineStore, EscalationSettingsRecord, FactoryRecord, HolidayRecord,
-    NotificationOutboxRecord, NotificationRecipientRecord, RateLimitDecision, ReportSummaryRecord,
-    TenantRecord, TicketSnapshot, TimelineResponse, BusinessHourEntry,
+    NotificationOutboxRecord, NotificationRecipientRecord, OwnerSummaryScheduleRecord,
+    RateLimitDecision, ReportSummaryRecord, TenantRecord, TicketSnapshot, TimelineResponse,
+    BusinessHourEntry,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -27,11 +28,13 @@ use uuid::Uuid;
 
 use crate::dto::{
     encode_cursor, parse_holiday_date, resolve_lifecycle_role, AddHolidayBody, AssetByQrParams,
-    BootstrapBody, ClaimNotificationsBody, CreateActorBody, CreateAssetBody, CreateFactoryBody,
-    CreateNotificationRecipientBody, CreateTenantBody, CreateTicketBody, DispatchOutcomeBody,
-    ListAssetsParams, ListFactoriesParams, ListNotificationsParams, ListTenantsParams,
-    ListTicketsParams, MembershipBody, ReportSummaryParams, ReplaceBusinessHoursBody,
-    TransitionBody, UpdateAssetQrBody, UpsertEscalationSettingsBody,
+    BootstrapBody, ClaimNotificationsBody, CompletePmItemBody, CreateActorBody, CreateAssetBody,
+    CreateFactoryBody, CreateNotificationRecipientBody, CreatePmItemBody, CreateTenantBody,
+    CreateTicketBody, DispatchOutcomeBody, ListAssetsParams, ListFactoriesParams,
+    ListNotificationsParams, ListOwnerSummaryDeliveriesParams, ListPmItemsParams,
+    ListTenantsParams, ListTicketsParams, MembershipBody,
+    ReportSummaryParams, ReplaceBusinessHoursBody, TransitionBody, UpdateAssetQrBody,
+    UpsertEscalationSettingsBody, UpsertOwnerSummaryScheduleBody,
 };
 
 /// Shared application state: the infrastructure store and local bootstrap secret.
@@ -726,6 +729,112 @@ async fn record_dispatch_outcome(
     Ok(Json(record))
 }
 
+/// Creates one PM checklist item for an asset (admin-only register write).
+async fn create_pm_item(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(body): ApiJson<CreatePmItemBody>,
+) -> Result<(StatusCode, Json<factoryboy_infra::PmItemRecord>), HttpError> {
+    require_admin(&actor)?;
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    let cmd = body.into_command(tenant_id, factory_id)?;
+    let record = state.store.create_pm_item(cmd).await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+/// Lists PM items with optional status/overdue and asset filters.
+async fn list_pm_items(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiQuery(params): ApiQuery<ListPmItemsParams>,
+) -> Result<Json<Value>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let query = params.into_query(tenant_id, factory_id)?;
+    let page = state.store.list_pm_items(query).await?;
+    let next_cursor = page.next_before.as_ref().map(encode_cursor);
+    Ok(Json(json!({
+        "items": page.items,
+        "next_cursor": next_cursor
+    })))
+}
+
+/// Marks one incomplete PM item done with completion date and completer.
+async fn complete_pm_item(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id, pm_item_id)): ApiPath<(Uuid, Uuid, Uuid)>,
+    ApiJson(body): ApiJson<CompletePmItemBody>,
+) -> Result<Json<factoryboy_infra::PmItemRecord>, HttpError> {
+    require_admin(&actor)?;
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    let cmd = body.into_command(tenant_id, factory_id, pm_item_id)?;
+    let record = state.store.complete_pm_item(cmd).await?;
+    Ok(Json(record))
+}
+
+/// Reads the per-factory owner-summary cadence schedule; 404 until configured.
+async fn get_owner_summary_schedule(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+) -> Result<Json<OwnerSummaryScheduleRecord>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let record = state
+        .store
+        .get_owner_summary_schedule(tenant_id, factory_id)
+        .await?
+        .ok_or_else(|| HttpError(ApiError::not_found("owner summary schedule not configured")))?;
+    Ok(Json(record))
+}
+
+/// Inserts or updates the per-factory owner-summary cadence schedule.
+async fn upsert_owner_summary_schedule(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(body): ApiJson<UpsertOwnerSummaryScheduleBody>,
+) -> Result<Json<OwnerSummaryScheduleRecord>, HttpError> {
+    require_admin(&actor)?;
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    let cmd = body.into_command(tenant_id, factory_id)?;
+    let record = state.store.upsert_owner_summary_schedule(cmd).await?;
+    Ok(Json(record))
+}
+
+/// Lists persisted owner-summary delivery snapshots newest first.
+async fn list_owner_summary_deliveries(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiQuery(params): ApiQuery<ListOwnerSummaryDeliveriesParams>,
+) -> Result<Json<Value>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let query = params.into_query(tenant_id, factory_id)?;
+    let page = state.store.list_owner_summary_deliveries(query).await?;
+    let next_cursor = page.next_before.as_ref().map(encode_cursor);
+    Ok(Json(json!({
+        "deliveries": page.deliveries,
+        "next_cursor": next_cursor
+    })))
+}
+
 /// Owner-summary ticket metrics, aggregated entirely in PostgreSQL and
 /// computed fresh per request (no Redis caching, no statics).
 async fn report_summary(
@@ -1008,8 +1117,24 @@ pub fn build_router(state: AppState) -> Router {
             delete(delete_holiday),
         )
         .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/pm-items",
+            get(list_pm_items).post(create_pm_item),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/pm-items/{pm_item_id}/complete",
+            post(complete_pm_item),
+        )
+        .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/reports/summary",
             get(report_summary),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/reports/summary/schedule",
+            get(get_owner_summary_schedule).put(upsert_owner_summary_schedule),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/reports/summary/deliveries",
+            get(list_owner_summary_deliveries),
         )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/tickets",

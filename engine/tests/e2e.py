@@ -4984,6 +4984,23 @@ def run_suite() -> None:
         "closed_tickets": 1,
         # Asset 1: E after A. Asset 2: B c2 and D after B c1. -> 3 repeats, 3 tickets, 2 assets.
         "repeat_breakdowns": {"count": 3, "affected_tickets": 3, "affected_assets": 2},
+        "pm_overdue": {"count": 0, "oldest_days_overdue": None},
+        "pm_completion": {
+            "due_count": 0,
+            "completed_count": 0,
+            "on_time_completed_count": 0,
+            "completion_rate": None,
+            "on_time_rate": None,
+        },
+        # Six lifecycle notifications were enqueued with no configured recipient.
+        "delivery": {
+            "failed_permanent": 0,
+            "retrying": 0,
+            "blocked": 0,
+            "unaddressed": 6,
+            "recovered": 0,
+        },
+        "escalations": {"fired": 0, "failed_permanent": 0, "recovered": 0},
     }
 
     resp = http(
@@ -5050,6 +5067,22 @@ def run_suite() -> None:
             },
             "closed_tickets": 0,
             "repeat_breakdowns": {"count": 0, "affected_tickets": 0, "affected_assets": 0},
+            "pm_overdue": {"count": 0, "oldest_days_overdue": None},
+            "pm_completion": {
+                "due_count": 0,
+                "completed_count": 0,
+                "on_time_completed_count": 0,
+                "completion_rate": None,
+                "on_time_rate": None,
+            },
+            "delivery": {
+                "failed_permanent": 0,
+                "retrying": 0,
+                "blocked": 0,
+                "unaddressed": 0,
+                "recovered": 0,
+            },
+            "escalations": {"fired": 0, "failed_permanent": 0, "recovered": 0},
         },
         "T17 empty factory summary exact shape",
     )
@@ -6416,6 +6449,595 @@ def run_suite() -> None:
     CHECKS.eq(esc_rows_j[0]["cycle_no"], 2, "T20 J escalation row cycle number")
     CHECKS.eq(esc_rows_j[0]["recipient"], f"+9192{tag20}a", "T20 J escalation recipient")
 
+
+    # ------------------------------------------------------------------ 21
+    section("21. Engine-owned PM register and assembled owner-summary delivery")
+
+    admin_token = bootstrap_admin()
+    resp = http(
+        "POST",
+        "/v1/tenants",
+        tenant_payload(f"Tenant T21 {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T21 tenant created")
+    tenant_t21 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t21}/factories",
+        factory_payload(f"Factory T21 A {rid}", timezone="UTC"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T21 factory created")
+    factory_t21 = resp.json["id"]
+    base21 = f"/v1/tenants/{tenant_t21}/factories/{factory_t21}"
+    resp = http(
+        "POST",
+        f"{base21}/assets",
+        asset_payload(f"Asset T21 A {rid}", f"qr-t21-a-{rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T21 asset A created")
+    asset_t21 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"{base21}/assets",
+        asset_payload(f"Asset T21 B {rid}", f"qr-t21-b-{rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T21 asset B created")
+    asset_t21_b = resp.json["id"]
+
+    today21 = datetime.now(timezone.utc).date()
+
+    def d21(offset_days: int) -> str:
+        return (today21 + timedelta(days=offset_days)).strftime("%Y-%m-%d")
+
+    def t21_wait(check, label: str, timeout: float = 20.0):
+        deadline = time.time() + timeout
+        last = None
+        while time.time() < deadline:
+            last = check()
+            if last:
+                return last
+            time.sleep(0.25)
+        raise AssertionError(f"T21 {label}: not met within {timeout}s (last={last!r})")
+
+    member_t21 = f"{prefix}-t21-member"
+    member_token_21 = ensure_actor_token(member_t21)
+    ensure_membership(tenant_t21, factory_t21, member_t21, "supervisor_technician")
+    outsider_t21 = f"{prefix}-t21-out"
+    outsider_token_21 = ensure_actor_token(outsider_t21)
+
+    # --- PM register authorization and creation ---
+    pm_path = f"{base21}/pm-items"
+    resp = http("GET", pm_path, token=outsider_token_21)
+    assert_error(resp, 403, "forbidden", "T21 non-member PM list denied")
+    resp = http(
+        "POST",
+        pm_path,
+        {"asset_id": asset_t21, "description": "x", "due_date": d21(0)},
+        token=member_token_21,
+    )
+    assert_error(resp, 403, "forbidden", "T21 non-admin PM create denied")
+    def t21_create(
+        label: str,
+        due_offset: int,
+        asset_id: str = None,
+        description: str = None,
+        note: str = "",
+        **extra,
+    ) -> dict:
+        payload = {
+            "asset_id": asset_id or asset_t21,
+            "description": description or f"PM {label} {rid}",
+            "due_date": d21(due_offset),
+            "note": note,
+        }
+        payload.update(extra)
+        resp = http("POST", pm_path, payload, token=admin_token)
+        CHECKS.eq(resp.status, 201, f"T21 PM {label} created")
+        return resp.json
+
+    # Validation failures before creating real rows.
+    bad_pm_bodies = [
+        ("missing description", {"asset_id": asset_t21, "due_date": d21(0)}),
+        ("empty description", {"asset_id": asset_t21, "description": "   ", "due_date": d21(0)}),
+        ("long description", {"asset_id": asset_t21, "description": "x" * 201, "due_date": d21(0)}),
+        ("bad due date format", {"asset_id": asset_t21, "description": "x", "due_date": "2026-1-1"}),
+        ("nonexistent due date", {"asset_id": asset_t21, "description": "x", "due_date": "2026-02-30"}),
+        ("bad asset uuid", {"asset_id": "nope", "description": "x", "due_date": d21(0)}),
+        ("long note", {"asset_id": asset_t21, "description": "x", "due_date": d21(0), "note": "n" * 501}),
+        (
+            "unknown field",
+            {"asset_id": asset_t21, "description": "x", "due_date": d21(0), "extra": 1},
+        ),
+    ]
+    for label, body in bad_pm_bodies:
+        resp = http("POST", pm_path, body, token=admin_token)
+        assert_error(resp, 400, "invalid_request", f"T21 PM create {label}")
+    resp = http(
+        "POST",
+        pm_path,
+        {"asset_id": str(uuid.uuid4()), "description": "x", "due_date": d21(0)},
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T21 PM create unknown asset")
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t21}/factories/{uuid.uuid4()}/pm-items",
+        {"asset_id": asset_t21, "description": "x", "due_date": d21(0)},
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T21 PM create unknown factory")
+
+    item_overdue1 = t21_create("overdue1", -3)
+    item_overdue2 = t21_create("overdue2", -1)
+    item_future = t21_create("future", 5)
+    item_today = t21_create("today", 0)
+    item_late = t21_create("late", -2, note="original note")
+    item_ontime = t21_create("ontime", -4, asset_id=asset_t21_b)
+
+    CHECKS.eq(item_overdue1["status"], "not_done", "T21 created item status not_done")
+    CHECKS.eq(item_overdue1["completed_on"], None, "T21 created item completed_on null")
+    CHECKS.eq(item_overdue1["completed_by"], None, "T21 created item completed_by null")
+    CHECKS.eq(item_overdue1["due_date"], d21(-3), "T21 created item due_date echo")
+    CHECKS.eq(item_overdue1["note"], "", "T21 created item default note empty")
+    CHECKS.eq(item_late["note"], "original note", "T21 created item note stored")
+    CHECKS.eq(item_overdue1["tenant_id"], tenant_t21, "T21 item tenant echo")
+    CHECKS.eq(item_overdue1["factory_id"], factory_t21, "T21 item factory echo")
+    CHECKS.eq(item_overdue1["asset_id"], asset_t21, "T21 item asset echo")
+
+    # --- Listing, filters, paging, validation ---
+    def t21_list(query: str = "", token=None):
+        return http(
+            "GET",
+            f"{pm_path}{('?' + query) if query else ''}",
+            token=token or admin_token,
+        )
+
+    resp = t21_list()
+    CHECKS.eq(resp.status, 200, "T21 PM list status")
+    CHECKS.eq(len(resp.json["items"]), 6, "T21 PM list returns six items")
+    CHECKS.eq(resp.json["next_cursor"], None, "T21 PM list no cursor on full page")
+    CHECKS.eq(set(resp.json.keys()), {"items", "next_cursor"}, "T21 PM list exact keys")
+
+    resp = t21_list("status=overdue")
+    CHECKS.eq(resp.status, 200, "T21 PM overdue list status")
+    overdue_ids = {row["id"] for row in resp.json["items"]}
+    CHECKS.eq(
+        overdue_ids,
+        {item_overdue1["id"], item_overdue2["id"], item_late["id"], item_ontime["id"]},
+        "T21 PM overdue list contains only incomplete items due before today",
+    )
+    resp = t21_list("status=done")
+    CHECKS.eq(resp.status, 200, "T21 PM done list status")
+    CHECKS.eq(resp.json["items"], [], "T21 PM done list empty before completion")
+    resp = t21_list("status=not_done")
+    CHECKS.eq(len(resp.json["items"]), 6, "T21 PM not_done list contains all items")
+    resp = t21_list(f"asset_id={asset_t21_b}")
+    CHECKS.eq(
+        [row["id"] for row in resp.json["items"]],
+        [item_ontime["id"]],
+        "T21 PM asset filter",
+    )
+
+    # Keyset paging over created_at,id.
+    seen_ids = []
+    cursor = None
+    for _ in range(4):
+        query = "limit=2" + (f"&cursor={cursor}" if cursor else "")
+        resp = t21_list(query)
+        CHECKS.eq(resp.status, 200, "T21 PM paged list status")
+        seen_ids.extend(row["id"] for row in resp.json["items"])
+        cursor = resp.json["next_cursor"]
+        if cursor is None:
+            break
+    CHECKS.eq(len(seen_ids), 6, "T21 PM paging yields all items once")
+    CHECKS.eq(len(set(seen_ids)), 6, "T21 PM paging yields no duplicates")
+    CHECKS.eq(cursor, None, "T21 PM paging ends without cursor")
+
+    for label, query in [
+        ("bad status", "status=bogus"),
+        ("limit zero", "limit=0"),
+        ("limit over max", "limit=101"),
+        ("limit non integer", "limit=abc"),
+        ("bad cursor", "cursor=garbage"),
+        ("bad asset uuid", "asset_id=nope"),
+        ("unknown param", "foo=1"),
+    ]:
+        resp = t21_list(query)
+        assert_error(resp, 400, "invalid_request", f"T21 PM list {label}")
+    resp = http(
+        "GET",
+        f"/v1/tenants/{tenant_t21}/factories/{uuid.uuid4()}/pm-items",
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T21 PM list unknown factory")
+    resp = t21_list(token=outsider_token_21)
+    assert_error(resp, 403, "forbidden", "T21 PM list outsider denied after creation")
+    resp = t21_list(token=member_token_21)
+    CHECKS.eq(resp.status, 200, "T21 PM list member allowed")
+
+    # --- Completion ---
+    def t21_complete(item_id: str, completed_on: str, completed_by: str = "sup-t21", **extra):
+        payload = {"completed_on": completed_on, "completed_by": completed_by}
+        payload.update(extra)
+        return http("POST", f"{pm_path}/{item_id}/complete", payload, token=admin_token)
+
+    # Validation failures do not change state.
+    for label, kwargs in [
+        ("bad completed_on", {"completed_on": "2026-13-01"}),
+        ("empty completed_by", {"completed_on": d21(0), "completed_by": "  "}),
+        ("control char completed_by", {"completed_on": d21(0), "completed_by": "a\nb"}),
+    ]:
+        resp = t21_complete(item_today["id"], **kwargs)
+        assert_error(resp, 400, "invalid_request", f"T21 complete {label}")
+    resp = http(
+        "POST",
+        f"{pm_path}/{item_today['id']}/complete",
+        {"completed_on": d21(0), "completed_by": "sup-t21", "extra": 1},
+        token=admin_token,
+    )
+    assert_error(resp, 400, "invalid_request", "T21 complete unknown field")
+    resp = t21_complete(item_today["id"], d21(0))
+    CHECKS.eq(resp.status, 200, "T21 complete today item")
+    CHECKS.eq(resp.json["status"], "done", "T21 completed today status done")
+    CHECKS.eq(resp.json["completed_on"], d21(0), "T21 completed today on date echo")
+    CHECKS.eq(resp.json["completed_by"], "sup-t21", "T21 completed today by echo")
+    CHECKS.eq(resp.json["note"], "", "T21 complete without note keeps empty note")
+
+    resp = t21_complete(item_late["id"], d21(-1), completed_by="sup-late", note="fixed late")
+    CHECKS.eq(resp.status, 200, "T21 complete late item")
+    CHECKS.eq(resp.json["completed_on"], d21(-1), "T21 late item completion date")
+    CHECKS.eq(resp.json["note"], "fixed late", "T21 complete replaces note when supplied")
+    CHECKS.eq(resp.json["completed_by"], "sup-late", "T21 late item completer")
+
+    resp = t21_complete(item_ontime["id"], d21(-4))
+    CHECKS.eq(resp.status, 200, "T21 complete on-time item")
+
+    # Re-completing is a conflict and an outsider/unknown id is rejected.
+    resp = t21_complete(item_today["id"], d21(0))
+    assert_error(resp, 409, "pm_item_conflict", "T21 complete already-done item conflict")
+    resp = t21_complete(str(uuid.uuid4()), d21(0))
+    assert_error(resp, 404, "not_found", "T21 complete unknown item")
+    resp = http(
+        "POST",
+        f"{pm_path}/{item_today['id']}/complete",
+        {"completed_on": d21(0), "completed_by": "x"},
+        token=member_token_21,
+    )
+    assert_error(resp, 403, "forbidden", "T21 non-admin complete denied")
+
+    resp = t21_list("status=done")
+    CHECKS.eq(
+        {row["id"] for row in resp.json["items"]},
+        {item_today["id"], item_late["id"], item_ontime["id"]},
+        "T21 PM done list contains completed items",
+    )
+    resp = t21_list("status=overdue")
+    CHECKS.eq(
+        {row["id"] for row in resp.json["items"]},
+        {item_overdue1["id"], item_overdue2["id"]},
+        "T21 PM overdue list excludes completed items",
+    )
+
+    # --- Extended report summary metrics ---
+    summary_path = f"{base21}/reports/summary"
+    as_of_21 = utc_stamp(datetime.now(timezone.utc) + timedelta(seconds=30))
+    resp = http(
+        "GET",
+        f"{summary_path}?lookback_days=10&as_of={urllib.parse.quote(as_of_21)}",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T21 summary status")
+    summary_21 = resp.json
+    CHECKS.eq(
+        summary_21["pm_overdue"],
+        {"count": 2, "oldest_days_overdue": 3},
+        "T21 summary pm_overdue",
+    )
+    CHECKS.eq(
+        summary_21["pm_completion"]["due_count"],
+        5,
+        "T21 summary pm due count",
+    )
+    CHECKS.eq(
+        summary_21["pm_completion"]["completed_count"],
+        3,
+        "T21 summary pm completed count",
+    )
+    CHECKS.eq(
+        summary_21["pm_completion"]["on_time_completed_count"],
+        2,
+        "T21 summary pm on-time count",
+    )
+    CHECKS.ok(
+        summary_21["pm_completion"]["completion_rate"] is not None
+        and abs(summary_21["pm_completion"]["completion_rate"] - 0.6) < 1e-9,
+        "T21 summary pm completion rate 3/5",
+    )
+    CHECKS.ok(
+        summary_21["pm_completion"]["on_time_rate"] is not None
+        and abs(summary_21["pm_completion"]["on_time_rate"] - (2 / 3)) < 1e-9,
+        "T21 summary pm on-time rate 2/3",
+    )
+    CHECKS.eq(
+        summary_21["delivery"],
+        {
+            "failed_permanent": 0,
+            "retrying": 0,
+            "blocked": 0,
+            "unaddressed": 0,
+            "recovered": 0,
+        },
+        "T21 summary delivery metrics for empty outbox",
+    )
+    CHECKS.eq(
+        summary_21["escalations"],
+        {"fired": 0, "failed_permanent": 0, "recovered": 0},
+        "T21 summary escalation metrics for empty firings",
+    )
+
+    # Narrow lookback excludes older due items: only today and yesterday remain
+    # (item_today due 0, item_late due -2 is outside a 2-day window? window
+    # starts 2 days before as_of's local date, so -2 is included; -3/-4 are not).
+    resp = http(
+        "GET",
+        f"{summary_path}?lookback_days=2&as_of={urllib.parse.quote(as_of_21)}",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T21 summary short lookback status")
+    CHECKS.eq(
+        resp.json["pm_completion"]["due_count"],
+        3,
+        "T21 summary short lookback due count (today, -1, -2)",
+    )
+    CHECKS.eq(
+        resp.json["pm_completion"]["completed_count"],
+        2,
+        "T21 summary short lookback completed count (today, -2)",
+    )
+    CHECKS.eq(
+        resp.json["pm_completion"]["on_time_completed_count"],
+        1,
+        "T21 summary short lookback on-time count (today)",
+    )
+
+    # --- Owner-summary schedule and cadence worker ---
+    schedule_path = f"{summary_path}/schedule"
+    deliveries_path = f"{summary_path}/deliveries"
+
+    resp = http("GET", schedule_path, token=admin_token)
+    assert_error(resp, 404, "not_found", "T21 schedule absent before configuration")
+    resp = http("GET", schedule_path, token=outsider_token_21)
+    assert_error(resp, 403, "forbidden", "T21 schedule outsider denied")
+    resp = http(
+        "PUT",
+        schedule_path,
+        {"cadence_days": 1, "lookback_days": 10, "enabled": True},
+        token=member_token_21,
+    )
+    assert_error(resp, 403, "forbidden", "T21 schedule non-admin write denied")
+
+    for label, body in [
+        ("cadence zero", {"cadence_days": 0, "lookback_days": 10, "enabled": True}),
+        ("cadence over max", {"cadence_days": 91, "lookback_days": 10, "enabled": True}),
+        ("lookback zero", {"cadence_days": 1, "lookback_days": 0, "enabled": True}),
+        ("lookback over max", {"cadence_days": 1, "lookback_days": 3651, "enabled": True}),
+        ("cadence float", {"cadence_days": 1.5, "lookback_days": 10, "enabled": True}),
+        ("cadence string", {"cadence_days": "1", "lookback_days": 10, "enabled": True}),
+        ("missing enabled", {"cadence_days": 1, "lookback_days": 10}),
+        (
+            "unknown field",
+            {"cadence_days": 1, "lookback_days": 10, "enabled": True, "x": 1},
+        ),
+    ]:
+        resp = http("PUT", schedule_path, body, token=admin_token)
+        assert_error(resp, 400, "invalid_request", f"T21 schedule {label}")
+
+    resp = http(
+        "PUT",
+        schedule_path,
+        {"cadence_days": 1, "lookback_days": 10, "enabled": True},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T21 schedule upsert status")
+    schedule_21 = resp.json
+    CHECKS.eq(schedule_21["tenant_id"], tenant_t21, "T21 schedule tenant echo")
+    CHECKS.eq(schedule_21["factory_id"], factory_t21, "T21 schedule factory echo")
+    CHECKS.eq(schedule_21["cadence_days"], 1, "T21 schedule cadence echo")
+    CHECKS.eq(schedule_21["lookback_days"], 10, "T21 schedule lookback echo")
+    CHECKS.eq(schedule_21["enabled"], True, "T21 schedule enabled echo")
+    CHECKS.eq(schedule_21["last_generated_at"], None, "T21 schedule not yet generated")
+    CHECKS.ok(
+        isinstance(schedule_21["created_at"], str) and schedule_21["created_at"].endswith("Z"),
+        "T21 schedule created_at RFC 3339 UTC",
+    )
+    CHECKS.ok(
+        isinstance(schedule_21["updated_at"], str) and schedule_21["updated_at"].endswith("Z"),
+        "T21 schedule updated_at RFC 3339 UTC",
+    )
+
+    resp = http("GET", schedule_path, token=member_token_21)
+    CHECKS.eq(resp.status, 200, "T21 schedule member read")
+    CHECKS.eq(resp.json, schedule_21, "T21 schedule read matches upsert response")
+
+    def t21_deliveries_count() -> int:
+        return int(
+            psql(
+                "SELECT count(*) FROM owner_summary_deliveries "
+                f"WHERE tenant_id = '{tenant_t21}' AND factory_id = '{factory_t21}'"
+            )
+        )
+
+    t21_wait(lambda: t21_deliveries_count() >= 1, "first scheduled delivery")
+    resp = http("GET", schedule_path, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T21 schedule read after generation")
+    CHECKS.ok(
+        resp.json["last_generated_at"] is not None
+        and resp.json["last_generated_at"].endswith("Z"),
+        "T21 schedule last_generated_at recorded",
+    )
+    first_last_generated = resp.json["last_generated_at"]
+
+    # A repeated PUT keeps last_generated_at (no cadence reset).
+    resp = http(
+        "PUT",
+        schedule_path,
+        {"cadence_days": 1, "lookback_days": 10, "enabled": True},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T21 schedule second upsert status")
+    CHECKS.eq(
+        resp.json["last_generated_at"],
+        first_last_generated,
+        "T21 schedule upsert preserves last_generated_at",
+    )
+
+    time.sleep(1.5)
+    CHECKS.eq(
+        t21_deliveries_count(),
+        1,
+        "T21 no duplicate delivery within cadence period",
+    )
+
+    resp = http("GET", deliveries_path, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T21 deliveries list status")
+    CHECKS.eq(len(resp.json["deliveries"]), 1, "T21 one delivery listed")
+    delivery_21 = resp.json["deliveries"][0]
+    CHECKS.eq(
+        set(delivery_21.keys()),
+        {
+            "delivery_id",
+            "tenant_id",
+            "factory_id",
+            "generated_at",
+            "as_of",
+            "window_from",
+            "lookback_days",
+            "summary",
+        },
+        "T21 delivery exact keys",
+    )
+    CHECKS.eq(delivery_21["tenant_id"], tenant_t21, "T21 delivery tenant echo")
+    CHECKS.eq(delivery_21["factory_id"], factory_t21, "T21 delivery factory echo")
+    CHECKS.eq(delivery_21["lookback_days"], 10, "T21 delivery lookback echo")
+    CHECKS.eq(delivery_21["generated_at"], delivery_21["as_of"], "T21 delivery generated_at is as_of")
+    CHECKS.eq(
+        delivery_21["summary"]["tenant_id"],
+        tenant_t21,
+        "T21 delivery summary tenant",
+    )
+    CHECKS.eq(
+        delivery_21["summary"]["factory_id"],
+        factory_t21,
+        "T21 delivery summary factory",
+    )
+    CHECKS.eq(
+        delivery_21["summary"]["as_of"],
+        delivery_21["as_of"],
+        "T21 delivery summary as_of matches",
+    )
+    CHECKS.eq(
+        delivery_21["summary"]["lookback_days"],
+        10,
+        "T21 delivery summary lookback matches",
+    )
+    CHECKS.eq(
+        delivery_21["summary"]["window_from"],
+        delivery_21["window_from"],
+        "T21 delivery summary window_from matches",
+    )
+    CHECKS.eq(
+        delivery_21["summary"]["pm_overdue"],
+        {"count": 2, "oldest_days_overdue": 3},
+        "T21 delivery summary pm_overdue",
+    )
+    CHECKS.eq(
+        delivery_21["summary"]["pm_completion"]["due_count"],
+        5,
+        "T21 delivery summary pm due count",
+    )
+    CHECKS.eq(
+        delivery_21["summary"]["pm_completion"]["completed_count"],
+        3,
+        "T21 delivery summary pm completed count",
+    )
+
+    # The stored snapshot equals a fresh read at the same as_of.
+    resp = http(
+        "GET",
+        f"{summary_path}?lookback_days=10&as_of={urllib.parse.quote(delivery_21['as_of'])}",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T21 summary at delivery as_of status")
+    CHECKS.eq(resp.json, delivery_21["summary"], "T21 delivery snapshot equals fresh read")
+
+    resp = http("GET", deliveries_path, token=outsider_token_21)
+    assert_error(resp, 403, "forbidden", "T21 deliveries outsider denied")
+    resp = http("GET", deliveries_path, token=member_token_21)
+    CHECKS.eq(resp.status, 200, "T21 deliveries member allowed")
+
+    # Force the schedule due again by backdating last_generated_at, then
+    # confirm the worker generates a second distinct delivery.
+    psql(
+        "UPDATE owner_summary_schedules SET last_generated_at = now() - interval '2 days' "
+        f"WHERE tenant_id = '{tenant_t21}' AND factory_id = '{factory_t21}'"
+    )
+    t21_wait(lambda: t21_deliveries_count() >= 2, "second scheduled delivery")
+    resp = http("GET", deliveries_path, token=admin_token)
+    CHECKS.eq(len(resp.json["deliveries"]), 2, "T21 two deliveries listed")
+    CHECKS.ok(
+        resp.json["deliveries"][0]["delivery_id"]
+        != resp.json["deliveries"][1]["delivery_id"],
+        "T21 deliveries have distinct ids",
+    )
+
+    # Deliveries list paging.
+    resp = http("GET", f"{deliveries_path}?limit=1", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T21 deliveries first page status")
+    CHECKS.eq(len(resp.json["deliveries"]), 1, "T21 deliveries first page size")
+    first_cursor = resp.json["next_cursor"]
+    CHECKS.ok(isinstance(first_cursor, str), "T21 deliveries first page cursor present")
+    resp = http(
+        "GET",
+        f"{deliveries_path}?limit=1&cursor={urllib.parse.quote(first_cursor)}",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T21 deliveries second page status")
+    CHECKS.eq(len(resp.json["deliveries"]), 1, "T21 deliveries second page size")
+    CHECKS.eq(resp.json["next_cursor"], None, "T21 deliveries second page no cursor")
+    resp = http("GET", f"{deliveries_path}?limit=0", token=admin_token)
+    assert_error(resp, 400, "invalid_request", "T21 deliveries limit zero")
+    resp = http("GET", f"{deliveries_path}?cursor=garbage", token=admin_token)
+    assert_error(resp, 400, "invalid_request", "T21 deliveries bad cursor")
+    resp = http(
+        "GET",
+        f"/v1/tenants/{tenant_t21}/factories/{uuid.uuid4()}/reports/summary/deliveries",
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T21 deliveries unknown factory")
+
+    # Disabling stops generation even when the cadence is due.
+    resp = http(
+        "PUT",
+        schedule_path,
+        {"cadence_days": 1, "lookback_days": 10, "enabled": False},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T21 schedule disable status")
+    CHECKS.eq(resp.json["enabled"], False, "T21 schedule disabled echo")
+    psql(
+        "UPDATE owner_summary_schedules SET last_generated_at = now() - interval '2 days' "
+        f"WHERE tenant_id = '{tenant_t21}' AND factory_id = '{factory_t21}'"
+    )
+    time.sleep(1.5)
+    CHECKS.eq(
+        t21_deliveries_count(),
+        2,
+        "T21 disabled schedule generates no delivery",
+    )
 
 def main() -> int:
     try:

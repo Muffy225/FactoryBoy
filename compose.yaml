@@ -65,6 +65,7 @@ services:
       FB_EVENT_CACHE_TTL_SECONDS: 300
       FB_PROJECTION_POLL_MS: 500
       FB_ESCALATION_POLL_MS: 500
+      FB_SUMMARY_POLL_MS: 500
       # Local-only dev bootstrap secret for POST /v1/auth/bootstrap.
       FB_BOOTSTRAP_TOKEN: ${FB_BOOTSTRAP_TOKEN:-factoryboy-local-bootstrap}
     ports:

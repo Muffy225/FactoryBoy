@@ -1,5 +1,6 @@
 //! Wire and persistence models for the FactoryBoy engine infrastructure.
 
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -612,6 +613,56 @@ pub struct RepeatBreakdownStats {
     pub affected_assets: i64,
 }
 
+/// PM-overdue metrics at the summary point-in-time in the factory timezone.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PmOverdueStats {
+    /// Incomplete PM items due before today in the factory timezone.
+    pub count: i64,
+    /// Days overdue for the oldest incomplete item; null when count is 0.
+    pub oldest_days_overdue: Option<i32>,
+}
+
+/// PM-completion metrics for items due inside the reporting window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PmCompletionStats {
+    /// PM items due inside the reporting window.
+    pub due_count: i64,
+    /// Completed PM items due inside the reporting window.
+    pub completed_count: i64,
+    /// Completed items whose completion date was on or before the due date.
+    pub on_time_completed_count: i64,
+    /// `completed_count / due_count`; null when no items were due.
+    pub completion_rate: Option<f64>,
+    /// `on_time_completed_count / completed_count`; null when none completed.
+    pub on_time_rate: Option<f64>,
+}
+
+/// Notification delivery failure and recovery counts inside the window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DeliveryStats {
+    /// Outbox rows that exhausted the retry budget (`failed_permanent`).
+    pub failed_permanent: i64,
+    /// Rows awaiting or scheduled for retry after at least one attempt.
+    pub retrying: i64,
+    /// Rows suppressed (`blocked`), for example escalation after acknowledgement.
+    pub blocked: i64,
+    /// Rows with no configured recipient (`unaddressed`, never claimable).
+    pub unaddressed: i64,
+    /// Rows eventually `sent` after more than one attempt.
+    pub recovered: i64,
+}
+
+/// Escalation firing and escalation-delivery failure counts inside the window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EscalationStats {
+    /// Escalation firings recorded inside the window.
+    pub fired: i64,
+    /// Escalation outbox rows in `failed_permanent` inside the window.
+    pub failed_permanent: i64,
+    /// Escalation outbox rows `sent` after more than one attempt inside the window.
+    pub recovered: i64,
+}
+
 /// Owner-summary ticket metrics for one factory, computed in PostgreSQL.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ReportSummaryRecord {
@@ -635,6 +686,183 @@ pub struct ReportSummaryRecord {
     pub closed_tickets: i64,
     /// Repeat-breakdown metrics.
     pub repeat_breakdowns: RepeatBreakdownStats,
+    /// PM-overdue metrics at `as_of` in the factory timezone.
+    pub pm_overdue: PmOverdueStats,
+    /// PM-completion metrics for items due in the reporting window.
+    pub pm_completion: PmCompletionStats,
+    /// Delivery failure and recovery counts for outbox rows created in the window.
+    pub delivery: DeliveryStats,
+    /// Escalation firing and delivery failure counts in the window.
+    pub escalations: EscalationStats,
+}
+
+/// Create-PM-item input after HTTP validation.
+#[derive(Debug, Clone)]
+pub struct CreatePmItemCommand {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Asset the checklist item belongs to.
+    pub asset_id: Uuid,
+    /// Trimmed item description (1..=200 chars).
+    pub description: String,
+    /// Manually set due date.
+    pub due_date: NaiveDate,
+    /// Optional note (0..=500 chars after trimming).
+    pub note: String,
+}
+
+/// Complete-PM-item input after HTTP validation.
+#[derive(Debug, Clone)]
+pub struct CompletePmItemCommand {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// PM item to mark complete.
+    pub pm_item_id: Uuid,
+    /// Completion date entered by the supervisor/owner.
+    pub completed_on: NaiveDate,
+    /// Actor or person reference who completed the item.
+    pub completed_by: String,
+    /// Replacement note when supplied; existing note is kept when absent.
+    pub note: Option<String>,
+}
+
+/// PM item returned by the PM-register endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PmItemRecord {
+    /// PM item UUID string.
+    pub id: String,
+    /// Tenant UUID string.
+    pub tenant_id: String,
+    /// Factory UUID string.
+    pub factory_id: String,
+    /// Asset UUID string.
+    pub asset_id: String,
+    /// Checklist item description.
+    pub description: String,
+    /// Due date as ISO date (YYYY-MM-DD).
+    pub due_date: String,
+    /// not_done or done.
+    pub status: String,
+    /// Completion date as ISO date, null until complete.
+    pub completed_on: Option<String>,
+    /// Completer reference, null until complete.
+    pub completed_by: Option<String>,
+    /// Optional note.
+    pub note: String,
+    /// RFC 3339 UTC creation time.
+    pub created_at: String,
+    /// RFC 3339 UTC last update time.
+    pub updated_at: String,
+}
+
+/// Query input for the PM-item list endpoint.
+#[derive(Debug, Clone)]
+pub struct ListPmItemsQuery {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Filter: not_done, done, or overdue (not done and due before today in
+    /// the factory timezone).
+    pub status: Option<String>,
+    /// Optional asset UUID filter.
+    pub asset_id: Option<Uuid>,
+    /// Page size (1..=100).
+    pub limit: u32,
+    /// Optional keyset cursor (created_at, id).
+    pub before: Option<ListCursor>,
+}
+
+/// PM-item list page.
+#[derive(Debug, Clone)]
+pub struct PmItemListPage {
+    /// PM items in the page.
+    pub items: Vec<PmItemRecord>,
+    /// Cursor for the next page, if any.
+    pub next_before: Option<ListCursor>,
+}
+
+/// Upsert owner-summary schedule input after HTTP validation.
+#[derive(Debug, Clone)]
+pub struct UpsertOwnerSummaryScheduleCommand {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Days between assembled summary deliveries (1..=90).
+    pub cadence_days: i32,
+    /// Lookback window in days used for each delivery (1..=3650).
+    pub lookback_days: i32,
+    /// Whether the cadence worker generates deliveries for this factory.
+    pub enabled: bool,
+}
+
+/// Owner-summary cadence schedule for one factory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OwnerSummaryScheduleRecord {
+    /// Tenant UUID string.
+    pub tenant_id: String,
+    /// Factory UUID string.
+    pub factory_id: String,
+    /// Days between deliveries.
+    pub cadence_days: i32,
+    /// Lookback window in days.
+    pub lookback_days: i32,
+    /// Whether the cadence is active.
+    pub enabled: bool,
+    /// RFC 3339 UTC time of the last generated delivery, null before the first.
+    pub last_generated_at: Option<String>,
+    /// RFC 3339 UTC creation time.
+    pub created_at: String,
+    /// RFC 3339 UTC last update time.
+    pub updated_at: String,
+}
+
+/// Persisted owner-summary delivery snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OwnerSummaryDeliveryRecord {
+    /// Delivery UUID string.
+    pub delivery_id: String,
+    /// Tenant UUID string.
+    pub tenant_id: String,
+    /// Factory UUID string.
+    pub factory_id: String,
+    /// RFC 3339 UTC generation time.
+    pub generated_at: String,
+    /// RFC 3339 UTC point-in-time inside the assembled summary.
+    pub as_of: String,
+    /// RFC 3339 UTC window start inside the assembled summary.
+    pub window_from: String,
+    /// Lookback window in days.
+    pub lookback_days: u32,
+    /// Full assembled owner-summary record.
+    pub summary: ReportSummaryRecord,
+}
+
+/// Query input for the owner-summary delivery list endpoint.
+#[derive(Debug, Clone)]
+pub struct ListOwnerSummaryDeliveriesQuery {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Page size (1..=100).
+    pub limit: u32,
+    /// Optional keyset cursor (generated_at, delivery_id).
+    pub before: Option<ListCursor>,
+}
+
+/// Owner-summary delivery list page.
+#[derive(Debug, Clone)]
+pub struct OwnerSummaryDeliveryListPage {
+    /// Deliveries in the page.
+    pub deliveries: Vec<OwnerSummaryDeliveryRecord>,
+    /// Cursor for the next page, if any.
+    pub next_before: Option<ListCursor>,
 }
 
 /// PostgreSQL transactional outbox payload projected to MongoDB.
