@@ -24,10 +24,10 @@ pub use error::{
 };
 pub use models::{
     AcknowledgementStats, AddHolidayCommand, AssetListPage, AssetRecord, BusinessHourEntry,
-    CommandResponse, CreateAssetCommand, CreateFactoryCommand, CreateNotificationRecipientCommand,
-    CreateTenantCommand, CreateTicketCommand, CycleSnapshot, EscalationSettingsRecord,
-    FactoryListPage, FactoryRecord, HolidayRecord, ListAssetsQuery, ListCursor,
-    ListFactoriesQuery, ListNotificationsQuery, ListTenantsQuery, ListTicketsQuery,
+    ClaimedNotificationRecord, CommandResponse, CreateAssetCommand, CreateFactoryCommand,
+    CreateNotificationRecipientCommand, CreateTenantCommand, CreateTicketCommand, CycleSnapshot,
+    EscalationSettingsRecord, FactoryListPage, FactoryRecord, HolidayRecord, ListAssetsQuery,
+    ListCursor, ListFactoriesQuery, ListNotificationsQuery, ListTenantsQuery, ListTicketsQuery,
     NotificationListPage, NotificationOutboxRecord, NotificationRecipientRecord, OpenStatusCounts,
     OpenTicketStats, OutboxEvent, RepeatBreakdownStats, ReplaceBusinessHoursCommand,
     ReportSummaryQuery, ReportSummaryRecord, ResolutionStats, TenantListPage, TenantRecord,
@@ -37,5 +37,7 @@ pub use models::{
 pub use mongo_store::MongoStore;
 pub use projection::{project_pending, run_projection_worker};
 pub use redis_store::{CachedEventResult, RateLimitDecision, RedisStore};
-pub use store::{ComponentHealth, EngineStore};
+pub use store::{
+    ComponentHealth, EngineStore, MAX_DISPATCH_ATTEMPTS, RETRY_BACKOFF_SECONDS,
+};
 pub use timefmt::{format_ts, parse_ts};

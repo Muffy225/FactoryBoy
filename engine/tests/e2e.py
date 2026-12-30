@@ -5525,6 +5525,415 @@ def run_suite() -> None:
     CHECKS.eq(rows[0]["purpose"], "ticket.new", "T18 unconfigured row purpose")
     CHECKS.ok(rows[0]["recipient"] is None, "T18 unconfigured row recipient is null")
 
+    # ------------------------------------------------------------------ 19
+    section("19. Notification dispatch claim and outcome")
+
+    admin_token = bootstrap_admin()
+    resp = http("POST", "/v1/tenants", tenant_payload(f"Tenant T19 {rid}"), token=admin_token)
+    CHECKS.eq(resp.status, 201, "T19 tenant created")
+    tenant_t19 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t19}/factories",
+        factory_payload(f"Factory T19 A {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T19 factory A created")
+    factory_t19 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t19}/factories",
+        factory_payload(f"Factory T19 B {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T19 factory B created (unconfigured)")
+    factory_t19_b = resp.json["id"]
+
+    t19_base_a = f"/v1/tenants/{tenant_t19}/factories/{factory_t19}"
+    t19_base_b = f"/v1/tenants/{tenant_t19}/factories/{factory_t19_b}"
+    t19_claim_a = f"{t19_base_a}/notifications/claim"
+    t19_claim_b = f"{t19_base_b}/notifications/claim"
+
+    op_id = f"{prefix}-t19-op"
+    sup_id = f"{prefix}-t19-sup"
+    op_b_id = f"{prefix}-t19-opb"
+    op_token = ensure_actor_token(op_id)
+    ensure_membership(tenant_t19, factory_t19, op_id, "operator_reporter")
+    sup_token = ensure_actor_token(sup_id)
+    ensure_membership(tenant_t19, factory_t19, sup_id, "supervisor_technician")
+    op_b_token = ensure_actor_token(op_b_id)
+    ensure_membership(tenant_t19, factory_t19_b, op_b_id, "operator_reporter")
+
+    # Two ticket.new recipients and one ticket.reopened recipient in A.
+    t19_tag = uuid.uuid4().hex[:8]
+    dest_1 = f"+9192{t19_tag}1"
+    dest_2 = f"+9192{t19_tag}2"
+    dest_5 = f"+9192{t19_tag}5"
+    for label, purpose, dest in [
+        ("new-1", "ticket.new", dest_1),
+        ("new-2", "ticket.new", dest_2),
+        ("reopened-1", "ticket.reopened", dest_5),
+    ]:
+        resp = http(
+            "POST",
+            f"{t19_base_a}/notifications/recipients",
+            {"purpose": purpose, "destination": dest, "display_name": f"T19 {label}"},
+            token=admin_token,
+        )
+        CHECKS.eq(resp.status, 201, f"T19 recipient {label} created")
+
+    for label, asset_qr in [("a1", f"qr-t19-a1-{rid}"), ("a2", f"qr-t19-a2-{rid}"), ("a3", f"qr-t19-a3-{rid}")]:
+        resp = http(
+            "POST",
+            f"{t19_base_a}/assets",
+            asset_payload(f"Asset T19 {label} {rid}", asset_qr),
+            token=admin_token,
+        )
+        CHECKS.eq(resp.status, 201, f"T19 asset {label} created")
+        if label == "a1":
+            t19_asset_1 = resp.json["id"]
+        elif label == "a2":
+            t19_asset_2 = resp.json["id"]
+        else:
+            t19_asset_3 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"{t19_base_b}/assets",
+        asset_payload(f"Asset T19 b1 {rid}", f"qr-t19-b1-{rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T19 asset b1 created")
+    t19_asset_b1 = resp.json["id"]
+
+    tickets_t19 = f"{t19_base_a}/tickets"
+
+    # Ticket X: two ticket.new rows (dest_1, dest_2).
+    resp = http(
+        "POST",
+        tickets_t19,
+        ticket_payload(f"{prefix}-t19-x", t19_asset_1, "operator_reporter", ts(7460), op_id),
+        token=op_token,
+    )
+    CHECKS.eq(resp.status, 201, "T19 ticket X created")
+    ticket_x = resp.json["ticket"]["id"]
+    # Ticket Y: two ticket.new rows, then Still Down adds one ticket.reopened row.
+    resp = http(
+        "POST",
+        tickets_t19,
+        ticket_payload(f"{prefix}-t19-y", t19_asset_2, "operator_reporter", ts(7465), op_id),
+        token=op_token,
+    )
+    CHECKS.eq(resp.status, 201, "T19 ticket Y created")
+    ticket_y = resp.json["ticket"]["id"]
+    resp = post_transition(
+        tenant_t19,
+        factory_t19,
+        ticket_y,
+        trans_payload(f"{prefix}-t19-y-ack", "ticket.acknowledged", "supervisor_technician", "New", 1, ts(7470), sup_id),
+    )
+    CHECKS.eq(resp.status, 200, "T19 ticket Y acknowledged")
+    resp = post_transition(
+        tenant_t19,
+        factory_t19,
+        ticket_y,
+        trans_payload(f"{prefix}-t19-y-res", "ticket.resolved", "supervisor_technician", "Acknowledged", 1, ts(7475), sup_id),
+    )
+    CHECKS.eq(resp.status, 200, "T19 ticket Y resolved")
+    resp = post_transition(
+        tenant_t19,
+        factory_t19,
+        ticket_y,
+        trans_payload(f"{prefix}-t19-y-still", "ticket.still_down", "operator_reporter", "Resolved", 1, ts(7480), op_id),
+    )
+    CHECKS.eq(resp.status, 200, "T19 ticket Y still down")
+    # Ticket Z in the unconfigured factory: one empty-recipient row.
+    resp = http(
+        "POST",
+        f"{t19_base_b}/tickets",
+        ticket_payload(f"{prefix}-t19-z", t19_asset_b1, "operator_reporter", ts(7490), op_b_id),
+        token=op_b_token,
+    )
+    CHECKS.eq(resp.status, 201, "T19 ticket Z created")
+    ticket_z = resp.json["ticket"]["id"]
+
+    # Authorization, scoping, and strict validation of the claim endpoint.
+    resp = http("POST", t19_claim_a, {}, token=op_token)
+    assert_error(resp, 403, "forbidden", "T19 non-admin claim denied")
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t19}/factories/{uuid.uuid4()}/notifications/claim",
+        {"limit": 5},
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T19 claim unknown factory")
+    for label, body in [
+        ("limit zero", {"limit": 0}),
+        ("limit over max", {"limit": 101}),
+        ("lease zero", {"lease_seconds": 0}),
+        ("lease over max", {"lease_seconds": 601}),
+        ("unknown field", {"limit": 5, "extra": 1}),
+    ]:
+        resp = http("POST", t19_claim_a, body, token=admin_token)
+        assert_error(resp, 400, "invalid_request", f"T19 claim {label}")
+    resp = http("POST", t19_claim_a, token=admin_token)
+    assert_error(resp, 400, "invalid_request", "T19 claim missing body")
+
+    # Unaddressed rows are never claimable.
+    resp = http("POST", t19_claim_b, {"limit": 10}, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T19 claim on unconfigured factory status")
+    CHECKS.eq(resp.json["claimed"], [], "T19 unconfigured factory claims nothing")
+    CHECKS.eq(resp.json["count"], 0, "T19 unconfigured factory claim count")
+
+    # First claim leases the oldest row only.
+    resp = http("POST", t19_claim_a, {"limit": 1, "lease_seconds": 60}, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T19 first claim status")
+    CHECKS.eq(resp.json["count"], 1, "T19 first claim count")
+    first_claim = resp.json["claimed"][0]
+    CHECKS.eq(
+        sorted(first_claim.keys()),
+        sorted(
+            [
+                "outbox_id",
+                "event_id",
+                "purpose",
+                "tenant_id",
+                "factory_id",
+                "ticket_id",
+                "asset_id",
+                "cycle_no",
+                "recipient",
+                "state",
+                "attempt_count",
+                "next_attempt_at",
+                "last_error",
+                "created_at",
+                "updated_at",
+            ]
+        ),
+        "T19 claimed row field set",
+    )
+    CHECKS.eq(first_claim["event_id"], f"{prefix}-t19-x", "T19 first claim is ticket X's event")
+    CHECKS.eq(first_claim["ticket_id"], ticket_x, "T19 first claim ticket reference")
+    CHECKS.eq(first_claim["asset_id"], t19_asset_1, "T19 first claim joined asset")
+    # X's two rows share the enqueue timestamp, so which of the two
+    # recipients is leased first follows the outbox_id tie-break.
+    CHECKS.ok(
+        first_claim["recipient"] in (dest_1, dest_2),
+        "T19 first claim recipient is a configured ticket.new recipient",
+    )
+    CHECKS.eq(first_claim["purpose"], "ticket.new", "T19 first claim purpose")
+    CHECKS.eq(first_claim["state"], "claimed", "T19 first claim state")
+    CHECKS.eq(first_claim["attempt_count"], 1, "T19 first claim attempt count")
+    CHECKS.eq(first_claim["cycle_no"], 1, "T19 first claim cycle")
+    lease_until = datetime.fromisoformat(first_claim["next_attempt_at"].replace("Z", "+00:00"))
+    claimed_at = datetime.fromisoformat(first_claim["updated_at"].replace("Z", "+00:00"))
+    CHECKS.eq(int((lease_until - claimed_at).total_seconds()), 60, "T19 lease deadline is 60s out")
+    x_first_outbox = first_claim["outbox_id"]
+
+    # Second claim picks up the remaining rows; leased rows are excluded.
+    resp = http("POST", t19_claim_a, {"limit": 10, "lease_seconds": 60}, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T19 second claim status")
+    CHECKS.eq(resp.json["count"], 4, "T19 second claim count")
+    second_ids = {row["outbox_id"] for row in resp.json["claimed"]}
+    CHECKS.ok(x_first_outbox not in second_ids, "T19 leased row is not re-claimed")
+    x_second = [row for row in resp.json["claimed"] if row["ticket_id"] == ticket_x]
+    CHECKS.eq(len(x_second), 1, "T19 second claim has ticket X's other row")
+    CHECKS.eq(x_second[0]["purpose"], "ticket.new", "T19 ticket X second row purpose")
+    CHECKS.ok(
+        x_second[0]["recipient"] in (dest_1, dest_2),
+        "T19 ticket X second row recipient",
+    )
+    y_claimed = [row for row in resp.json["claimed"] if row["ticket_id"] == ticket_y]
+    CHECKS.eq(
+        sorted((row["purpose"], row["recipient"]) for row in y_claimed),
+        [("ticket.new", dest_1), ("ticket.new", dest_2), ("ticket.reopened", dest_5)],
+        "T19 second claim Y contents",
+    )
+    y_d1_outbox = [
+        row for row in y_claimed if row["purpose"] == "ticket.new" and row["recipient"] == dest_1
+    ][0]["outbox_id"]
+    y_d2_outbox = [
+        row for row in y_claimed if row["purpose"] == "ticket.new" and row["recipient"] == dest_2
+    ][0]["outbox_id"]
+    y_d5_outbox = [row for row in y_claimed if row["purpose"] == "ticket.reopened"][0]["outbox_id"]
+    CHECKS.eq(
+        [row for row in y_claimed if row["purpose"] == "ticket.reopened"][0]["cycle_no"],
+        2,
+        "T19 reopened claim is cycle 2",
+    )
+
+    # Nothing left to claim while leases are active.
+    resp = http("POST", t19_claim_a, {"limit": 10}, token=admin_token)
+    CHECKS.eq(resp.json["count"], 0, "T19 claim is empty while leases hold")
+
+    # Ticket W: two fresh pending rows for the lease-takeover path.
+    resp = http(
+        "POST",
+        tickets_t19,
+        ticket_payload(f"{prefix}-t19-w", t19_asset_1, "operator_reporter", ts(7485), op_id),
+        token=op_token,
+    )
+    CHECKS.eq(resp.status, 201, "T19 ticket W created")
+    ticket_w = resp.json["ticket"]["id"]
+
+    # Lease takeover: a 1s lease expires and the row is reclaimed.
+    resp = http("POST", t19_claim_a, {"limit": 1, "lease_seconds": 1}, token=admin_token)
+    CHECKS.eq(resp.json["count"], 1, "T19 short-lease claim count")
+    w_d1_outbox = resp.json["claimed"][0]["outbox_id"]
+    CHECKS.eq(resp.json["claimed"][0]["event_id"], f"{prefix}-t19-w", "T19 short-lease claim is ticket W")
+    time.sleep(2.0)
+    resp = http("POST", t19_claim_a, {"limit": 10, "lease_seconds": 60}, token=admin_token)
+    CHECKS.eq(resp.json["count"], 2, "T19 takeover claim count")
+    takeover = {row["outbox_id"]: row for row in resp.json["claimed"]}
+    CHECKS.ok(w_d1_outbox in takeover, "T19 expired lease is taken over")
+    CHECKS.eq(takeover[w_d1_outbox]["attempt_count"], 2, "T19 takeover increments attempts")
+
+    # Outcome authorization, scoping, and validation.
+    t19_outcome_a = f"{t19_base_a}/notifications"
+    resp = http("POST", f"{t19_outcome_a}/{y_d1_outbox}/outcome", {"result": "sent"}, token=op_token)
+    assert_error(resp, 403, "forbidden", "T19 non-admin outcome denied")
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t19}/factories/{uuid.uuid4()}/notifications/{y_d1_outbox}/outcome",
+        {"result": "sent"},
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T19 outcome unknown factory")
+    resp = http(
+        "POST", f"{t19_outcome_a}/{uuid.uuid4()}/outcome", {"result": "sent"}, token=admin_token
+    )
+    assert_error(resp, 404, "not_found", "T19 outcome unknown outbox row")
+    for label, body in [
+        ("bad result", {"result": "queued"}),
+        ("error with sent", {"result": "sent", "error": "x"}),
+        ("long error", {"result": "retry", "error": "e" * 501}),
+        ("control character error", {"result": "retry", "error": "bad\nerror"}),
+        ("unknown field", {"result": "sent", "extra": 1}),
+    ]:
+        resp = http(
+            "POST", f"{t19_outcome_a}/{y_d1_outbox}/outcome", body, token=admin_token
+        )
+        assert_error(resp, 400, "invalid_request", f"T19 outcome {label}")
+
+    # A fresh ticket V gives pending rows for the outcome tests.
+    resp = http(
+        "POST",
+        tickets_t19,
+        ticket_payload(f"{prefix}-t19-v", t19_asset_3, "operator_reporter", ts(7495), op_id),
+        token=op_token,
+    )
+    CHECKS.eq(resp.status, 201, "T19 ticket V created")
+    ticket_v = resp.json["ticket"]["id"]
+    resp = http("GET", f"{t19_base_a}/notifications?ticket_id={ticket_v}", token=admin_token)
+    v_rows = resp.json["notifications"]
+    CHECKS.eq(len(v_rows), 2, "T19 ticket V has two rows")
+    v_d1_outbox = [r for r in v_rows if r["recipient"] == dest_1][0]["outbox_id"]
+    v_d2_outbox = [r for r in v_rows if r["recipient"] == dest_2][0]["outbox_id"]
+
+    # Outcome on a row that was never claimed is a conflict.
+    resp = http("POST", f"{t19_outcome_a}/{v_d1_outbox}/outcome", {"result": "sent"}, token=admin_token)
+    assert_error(resp, 409, "dispatch_conflict", "T19 outcome on unclaimed row rejected")
+
+    # sent closes the row and clears retry bookkeeping.
+    resp = http("POST", f"{t19_outcome_a}/{y_d1_outbox}/outcome", {"result": "sent"}, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T19 sent outcome status")
+    CHECKS.eq(resp.json["state"], "sent", "T19 sent outcome state")
+    CHECKS.ok(resp.json["next_attempt_at"] is None, "T19 sent outcome clears next attempt")
+    CHECKS.ok(resp.json["last_error"] is None, "T19 sent outcome clears error")
+    CHECKS.eq(resp.json["attempt_count"], 1, "T19 sent outcome keeps attempt count")
+    resp = http("POST", f"{t19_outcome_a}/{y_d1_outbox}/outcome", {"result": "sent"}, token=admin_token)
+    assert_error(resp, 409, "dispatch_conflict", "T19 second sent outcome rejected")
+
+    # retry schedules the fixed backoff and stores the sanitized error.
+    resp = http(
+        "POST",
+        f"{t19_outcome_a}/{y_d2_outbox}/outcome",
+        {"result": "retry", "error": "provider timeout"},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T19 retry outcome status")
+    CHECKS.eq(resp.json["state"], "retry_scheduled", "T19 retry outcome state")
+    CHECKS.eq(resp.json["last_error"], "provider timeout", "T19 retry outcome stores error")
+    retry_until = datetime.fromisoformat(resp.json["next_attempt_at"].replace("Z", "+00:00"))
+    retried_at = datetime.fromisoformat(resp.json["updated_at"].replace("Z", "+00:00"))
+    CHECKS.eq(int((retry_until - retried_at).total_seconds()), 60, "T19 retry backoff is 60s")
+    # A retry-scheduled row is not claimable until the backoff passes.
+    resp = http("POST", t19_claim_a, {"limit": 10}, token=admin_token)
+    claim_ids = {row["outbox_id"] for row in resp.json["claimed"]}
+    CHECKS.ok(y_d2_outbox not in claim_ids, "T19 retry row is not claimable during backoff")
+
+    # retry without an error keeps last_error null.
+    resp = http("POST", f"{t19_outcome_a}/{y_d5_outbox}/outcome", {"result": "retry"}, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T19 retry without error status")
+    CHECKS.eq(resp.json["state"], "retry_scheduled", "T19 retry without error state")
+    CHECKS.ok(resp.json["last_error"] is None, "T19 retry without error keeps null error")
+
+    # failed_permanent closes the row with the error (v_d2 was claimed by
+    # the backoff-check claim above).
+    resp = http(
+        "POST",
+        f"{t19_outcome_a}/{v_d2_outbox}/outcome",
+        {"result": "failed_permanent", "error": "invalid number"},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T19 permanent outcome status")
+    CHECKS.eq(resp.json["state"], "failed_permanent", "T19 permanent outcome state")
+    CHECKS.eq(resp.json["last_error"], "invalid number", "T19 permanent outcome stores error")
+    CHECKS.ok(resp.json["next_attempt_at"] is None, "T19 permanent outcome clears next attempt")
+
+    # An exhausted retry budget fails permanently in the same statement.
+    # Ticket W's first row is claimed with attempt_count 2; arrange the
+    # budget boundary directly in PostgreSQL and confirm the policy.
+    marker = psql(
+        "UPDATE notification_outbox SET attempt_count = 5, next_attempt_at = NULL "
+        f"WHERE outbox_id = '{w_d1_outbox}'"
+    )
+    CHECKS.ok("UPDATE 1" in marker, "T19 exhaustion fixture applied")
+    resp = http(
+        "POST",
+        f"{t19_outcome_a}/{w_d1_outbox}/outcome",
+        {"result": "retry", "error": "still failing"},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T19 exhausted retry outcome status")
+    CHECKS.eq(resp.json["state"], "failed_permanent", "T19 exhausted retry fails permanently")
+    CHECKS.eq(resp.json["attempt_count"], 5, "T19 exhausted retry keeps attempt count")
+    CHECKS.eq(resp.json["last_error"], "still failing", "T19 exhausted retry stores error")
+    CHECKS.ok(resp.json["next_attempt_at"] is None, "T19 exhausted retry clears next attempt")
+
+    # Closed and retrying rows stay out of claims; the visibility read
+    # reflects every dispatch state.
+    resp = http("POST", t19_claim_a, {"limit": 100}, token=admin_token)
+    final_claim_ids = {row["outbox_id"] for row in resp.json["claimed"]}
+    for outbox_id, label in [
+        (y_d1_outbox, "sent"),
+        (y_d2_outbox, "retry backoff"),
+        (y_d5_outbox, "retry backoff"),
+        (v_d2_outbox, "failed permanent"),
+        (w_d1_outbox, "failed permanent"),
+    ]:
+        CHECKS.ok(outbox_id not in final_claim_ids, f"T19 {label} row is not claimable")
+
+    resp = http("GET", f"{t19_base_a}/notifications?state=sent", token=admin_token)
+    CHECKS.eq(len(resp.json["notifications"]), 1, "T19 one sent row visible")
+    CHECKS.eq(resp.json["notifications"][0]["outbox_id"], y_d1_outbox, "T19 sent row identity")
+    resp = http(
+        "GET", f"{t19_base_a}/notifications?state=failed_permanent", token=admin_token
+    )
+    CHECKS.eq(
+        sorted(row["outbox_id"] for row in resp.json["notifications"]),
+        sorted([v_d2_outbox, w_d1_outbox]),
+        "T19 failed-permanent rows visible",
+    )
+    resp = http(
+        "GET", f"{t19_base_a}/notifications?state=retry_scheduled", token=admin_token
+    )
+    CHECKS.eq(
+        sorted(row["outbox_id"] for row in resp.json["notifications"]),
+        sorted([y_d2_outbox, y_d5_outbox]),
+        "T19 retry-scheduled rows visible",
+    )
+
 
 def main() -> int:
     try:

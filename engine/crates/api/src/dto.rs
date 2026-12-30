@@ -808,6 +808,109 @@ pub fn parse_holiday_date(raw: &str) -> Result<NaiveDate, ApiError> {
     })
 }
 
+/// Default number of rows leased per claim call.
+pub const DEFAULT_CLAIM_LIMIT: u32 = 20;
+/// Minimum number of rows leased per claim call.
+pub const MIN_CLAIM_LIMIT: u32 = 1;
+/// Maximum number of rows leased per claim call.
+pub const MAX_CLAIM_LIMIT: u32 = 100;
+/// Default claim lease duration in seconds.
+pub const DEFAULT_LEASE_SECONDS: u32 = 60;
+/// Minimum claim lease duration in seconds.
+pub const MIN_LEASE_SECONDS: u32 = 1;
+/// Maximum claim lease duration in seconds.
+pub const MAX_LEASE_SECONDS: u32 = 600;
+
+/// `POST .../notifications/claim` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimNotificationsBody {
+    /// Maximum number of rows to lease (1..=100; default 20).
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Lease duration in seconds (1..=600; default 60). A row whose lease
+    /// expires without an outcome becomes claimable again.
+    #[serde(default)]
+    pub lease_seconds: Option<u32>,
+}
+
+impl ClaimNotificationsBody {
+    /// Validates the claim parameters.
+    pub fn into_parts(self) -> Result<(u32, u32), ApiError> {
+        let limit = match self.limit {
+            None => DEFAULT_CLAIM_LIMIT,
+            Some(value) if (MIN_CLAIM_LIMIT..=MAX_CLAIM_LIMIT).contains(&value) => value,
+            Some(_) => {
+                return Err(ApiError::invalid_request(
+                    "limit must be between 1 and 100",
+                ))
+            }
+        };
+        let lease_seconds = match self.lease_seconds {
+            None => DEFAULT_LEASE_SECONDS,
+            Some(value) if (MIN_LEASE_SECONDS..=MAX_LEASE_SECONDS).contains(&value) => value,
+            Some(_) => {
+                return Err(ApiError::invalid_request(
+                    "lease_seconds must be between 1 and 600",
+                ))
+            }
+        };
+        Ok((limit, lease_seconds))
+    }
+}
+
+/// `POST .../notifications/{outbox_id}/outcome` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatchOutcomeBody {
+    /// Dispatch result: `sent`, `retry`, or `failed_permanent`.
+    pub result: String,
+    /// Optional sanitized error; ignored only for `sent`-with-error, which
+    /// is rejected. Trimmed to 1..=500 characters when present.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl DispatchOutcomeBody {
+    /// Validates the result and error into store inputs.
+    pub fn into_parts(self) -> Result<(String, Option<String>), ApiError> {
+        match self.result.as_str() {
+            "sent" | "retry" | "failed_permanent" => {}
+            _ => {
+                return Err(ApiError::invalid_request(
+                    "result must be sent, retry, or failed_permanent",
+                ))
+            }
+        }
+        let result = self.result;
+        let error = match self.error {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if trimmed.chars().count() > 500 {
+                    return Err(ApiError::invalid_request(
+                        "error must be 0..=500 characters after trimming",
+                    ));
+                } else if trimmed.chars().any(|ch| ch.is_control()) {
+                    return Err(ApiError::invalid_request(
+                        "error must not contain control characters",
+                    ));
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+        };
+        if result == "sent" && error.is_some() {
+            return Err(ApiError::invalid_request(
+                "error must not be provided when result is sent",
+            ));
+        }
+        Ok((result, error))
+    }
+}
+
 /// Trims an optional free-text field that may legitimately be empty.
 fn trim_optional(
     raw: &Option<String>,

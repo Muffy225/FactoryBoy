@@ -373,7 +373,8 @@ pub struct NotificationOutboxRecord {
     pub state: String,
     /// Dispatch attempts recorded so far.
     pub attempt_count: i32,
-    /// Next retry time, if scheduled.
+    /// Next retry time when `retry_scheduled`, or the lease deadline while
+    /// `claimed`; null otherwise.
     pub next_attempt_at: Option<String>,
     /// Sanitized last dispatch error, if any.
     pub last_error: Option<String>,
@@ -502,6 +503,43 @@ pub struct HolidayRecord {
     pub note: String,
     /// RFC 3339 UTC creation time.
     pub created_at: String,
+}
+
+/// One notification row leased to a dispatcher by the claim endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClaimedNotificationRecord {
+    /// Outbox row UUID string.
+    pub outbox_id: String,
+    /// Ledger event that enqueued this notification.
+    pub event_id: String,
+    /// Notification purpose (`ticket.new`, `ticket.reopened`, or `escalation`).
+    pub purpose: String,
+    /// Tenant UUID string.
+    pub tenant_id: String,
+    /// Factory UUID string.
+    pub factory_id: String,
+    /// Ticket UUID string the notification is about.
+    pub ticket_id: String,
+    /// Asset UUID string of the ticket (joined from PostgreSQL) so the
+    /// dispatcher can compose the message without extra reads.
+    pub asset_id: String,
+    /// Resulting cycle number of the enqueueing event.
+    pub cycle_no: i32,
+    /// Resolved delivery destination (never empty for claimed rows).
+    pub recipient: String,
+    /// Dispatch state; always `claimed` in this response.
+    pub state: String,
+    /// Dispatch attempts recorded so far, including this claim.
+    pub attempt_count: i32,
+    /// Lease deadline: the row returns to claimable state at this time if
+    /// no outcome has been recorded.
+    pub next_attempt_at: String,
+    /// Sanitized last dispatch error, if any.
+    pub last_error: Option<String>,
+    /// RFC 3339 UTC enqueue time.
+    pub created_at: String,
+    /// RFC 3339 UTC claim time.
+    pub updated_at: String,
 }
 
 /// Query input for the owner-summary ticket metrics read.

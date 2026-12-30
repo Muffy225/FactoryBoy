@@ -116,6 +116,17 @@ impl ApiError {
         )
     }
 
+    /// 409 `dispatch_conflict`: a dispatch outcome was recorded for a row
+    /// that is not currently leased (`claimed`) to the caller.
+    pub fn dispatch_conflict(outbox_id: &str) -> Self {
+        Self::new(
+            409,
+            "dispatch_conflict",
+            "notification is not in the claimed state",
+            json!({ "outbox_id": outbox_id }),
+        )
+    }
+
     /// 503 `dependency_unavailable`.
     pub fn dependency_unavailable(component: &str) -> Self {
         Self::new(

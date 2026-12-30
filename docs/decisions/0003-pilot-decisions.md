@@ -13,7 +13,9 @@ The local engine slice had reached a point where every remaining backend item wa
 
 ### 1. Notification dispatch interface: claim endpoint on the Rust API
 
-n8n (the proposed stateless dispatcher) polls a claim endpoint on the Rust API. The engine atomically leases pending notification outbox rows to the caller and records dispatch outcomes through a callback endpoint. n8n never receives PostgreSQL credentials and never reads engine tables directly; the Rust API remains the sole writer of outbox state, preserving ADR 0002's no-dual-write rules. Lease, retry, and failure semantics are recorded in outbox rows so `GET .../notifications` keeps full visibility. **The claim and outcome endpoints are not built yet; their contract is To verify when implemented.**
+n8n (the proposed stateless dispatcher) polls a claim endpoint on the Rust API. The engine atomically leases pending notification outbox rows to the caller and records dispatch outcomes through a callback endpoint. n8n never receives PostgreSQL credentials and never reads engine tables directly; the Rust API remains the sole writer of outbox state, preserving ADR 0002's no-dual-write rules. Lease, retry, and failure semantics are recorded in outbox rows so `GET .../notifications` keeps full visibility.
+
+**Implemented and verified locally (2026-12-30):** `POST .../notifications/claim` leases eligible rows in one atomic statement (`FOR UPDATE SKIP LOCKED`, oldest first; claim size 1–100 default 20; lease 1–600 seconds default 60; expired leases can be taken over, incrementing the attempt count) and `POST .../notifications/{outbox_id}/outcome` records `sent` / `retry` / `failed_permanent` with a pilot retry policy (fixed 60-second backoff, 5-attempt budget failing permanently in the same statement, sanitized 1–500-character errors). Rows with an empty recipient (unconfigured factory) are visible but never claimable. The n8n polling workflow, the WhatsApp provider path, and provider-side opt-in/`blocked` handling are **not built** and remain **To verify** (T5–T7).
 
 ### 2. Notification and escalation configuration: engine-owned for the pilot
 
@@ -39,7 +41,7 @@ The pilot uses the existing token model, hardened: TLS terminated at a reverse p
 
 ## Validation items
 
-- Claim/outcome endpoint contract, lease expiry, and retry semantics: **To verify** when built.
+- ~~Claim/outcome endpoint contract, lease expiry, and retry semantics~~ — **Verified locally (2026-12-30)** in the root README's [Local verification record](../../README.md#local-verification-record-2026-12-29); the n8n dispatcher workflow and WhatsApp path remain **To verify** (T5–T7).
 - Escalation scheduler evaluation (threshold, business hours, holidays, once-per-cycle dedupe): **To verify** when built.
 - Pilot auth hardening (TLS, disabled bootstrap, per-actor issuance, rotation) on the target deployment: **To verify**.
 - Configuration foundation (tables, admin API, recipient resolution at enqueue): **Verified locally (2026-12-30)** in the root README's [Local verification record](../../README.md#local-verification-record-2026-12-29).

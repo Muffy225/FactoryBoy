@@ -18,8 +18,8 @@ use factoryboy_infra::{
     bootstrap_admin, constant_time_eq, create_actor, factory_exists, remove_membership,
     revoke_actor_tokens, rotate_actor_token, ApiError, AssetRecord, AuthenticatedActor,
     CommandResponse, EngineStore, EscalationSettingsRecord, FactoryRecord, HolidayRecord,
-    NotificationRecipientRecord, RateLimitDecision, ReportSummaryRecord, TenantRecord,
-    TicketSnapshot, TimelineResponse, BusinessHourEntry,
+    NotificationOutboxRecord, NotificationRecipientRecord, RateLimitDecision, ReportSummaryRecord,
+    TenantRecord, TicketSnapshot, TimelineResponse, BusinessHourEntry,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -27,11 +27,11 @@ use uuid::Uuid;
 
 use crate::dto::{
     encode_cursor, parse_holiday_date, resolve_lifecycle_role, AddHolidayBody, AssetByQrParams,
-    BootstrapBody, CreateActorBody, CreateAssetBody, CreateFactoryBody,
-    CreateNotificationRecipientBody, CreateTenantBody, CreateTicketBody, ListAssetsParams,
-    ListFactoriesParams, ListNotificationsParams, ListTenantsParams, ListTicketsParams,
-    MembershipBody, ReportSummaryParams, ReplaceBusinessHoursBody, TransitionBody,
-    UpdateAssetQrBody, UpsertEscalationSettingsBody,
+    BootstrapBody, ClaimNotificationsBody, CreateActorBody, CreateAssetBody, CreateFactoryBody,
+    CreateNotificationRecipientBody, CreateTenantBody, CreateTicketBody, DispatchOutcomeBody,
+    ListAssetsParams, ListFactoriesParams, ListNotificationsParams, ListTenantsParams,
+    ListTicketsParams, MembershipBody, ReportSummaryParams, ReplaceBusinessHoursBody,
+    TransitionBody, UpdateAssetQrBody, UpsertEscalationSettingsBody,
 };
 
 /// Shared application state: the infrastructure store and local bootstrap secret.
@@ -683,6 +683,49 @@ async fn delete_holiday(
     Ok(Json(json!({ "removed": true })))
 }
 
+/// Leases dispatchable notification rows to the caller in one atomic
+/// statement (ADR 0003 decision 1). Pilot callers use a platform-admin
+/// token; a dedicated least-privilege dispatcher credential is future
+/// hardening. Nothing is cached in Redis.
+async fn claim_notifications(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(body): ApiJson<ClaimNotificationsBody>,
+) -> Result<Json<Value>, HttpError> {
+    require_admin(&actor)?;
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    let (limit, lease_seconds) = body.into_parts()?;
+    let claimed = state
+        .store
+        .claim_notifications(tenant_id, factory_id, limit, lease_seconds)
+        .await?;
+    let count = claimed.len();
+    Ok(Json(json!({ "claimed": claimed, "count": count })))
+}
+
+/// Records a dispatcher outcome for one claimed row. `retry` past the
+/// attempt budget fails permanently inside the same statement.
+async fn record_dispatch_outcome(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id, outbox_id)): ApiPath<(Uuid, Uuid, Uuid)>,
+    ApiJson(body): ApiJson<DispatchOutcomeBody>,
+) -> Result<Json<NotificationOutboxRecord>, HttpError> {
+    require_admin(&actor)?;
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    let (result, error) = body.into_parts()?;
+    let record = state
+        .store
+        .record_dispatch_outcome(tenant_id, factory_id, outbox_id, &result, error.as_deref())
+        .await?;
+    Ok(Json(record))
+}
+
 /// Owner-summary ticket metrics, aggregated entirely in PostgreSQL and
 /// computed fresh per request (no Redis caching, no statics).
 async fn report_summary(
@@ -931,6 +974,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/notifications",
             get(list_notifications),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/notifications/claim",
+            post(claim_notifications),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/notifications/{outbox_id}/outcome",
+            post(record_dispatch_outcome),
         )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/notifications/recipients",

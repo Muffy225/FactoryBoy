@@ -22,10 +22,10 @@ use crate::error::{
 };
 use crate::models::{
     AcknowledgementStats, AddHolidayCommand, AssetListPage, AssetRecord, BusinessHourEntry,
-    CommandResponse, CreateAssetCommand, CreateFactoryCommand, CreateNotificationRecipientCommand,
-    CreateTenantCommand, CreateTicketCommand, CycleSnapshot, EscalationSettingsRecord,
-    FactoryListPage, FactoryRecord, HolidayRecord, ListAssetsQuery, ListCursor,
-    ListFactoriesQuery, ListNotificationsQuery, ListTenantsQuery, ListTicketsQuery,
+    ClaimedNotificationRecord, CommandResponse, CreateAssetCommand, CreateFactoryCommand,
+    CreateNotificationRecipientCommand, CreateTenantCommand, CreateTicketCommand, CycleSnapshot,
+    EscalationSettingsRecord, FactoryListPage, FactoryRecord, HolidayRecord, ListAssetsQuery,
+    ListCursor, ListFactoriesQuery, ListNotificationsQuery, ListTenantsQuery, ListTicketsQuery,
     NotificationListPage, NotificationOutboxRecord, NotificationRecipientRecord, OpenStatusCounts,
     OpenTicketStats, OutboxEvent, RepeatBreakdownStats, ReplaceBusinessHoursCommand,
     ReportSummaryQuery, ReportSummaryRecord, ResolutionStats, TenantListPage, TenantRecord,
@@ -198,6 +198,26 @@ struct HolidayRow {
     created_at: DateTime<Utc>,
 }
 
+/// Claim query output: outbox columns plus the ticket's asset joined in.
+#[derive(Debug, Clone, FromRow)]
+struct ClaimedNotificationRow {
+    outbox_id: Uuid,
+    event_id: String,
+    purpose: String,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    ticket_id: Uuid,
+    asset_id: Uuid,
+    cycle_no: i32,
+    recipient: String,
+    state: String,
+    attempt_count: i32,
+    next_attempt_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
 /// Scalar aggregate outputs of the owner-summary query. Medians are null when
 /// their population is empty; everything else is a plain count.
 #[derive(Debug, Clone, FromRow)]
@@ -222,6 +242,14 @@ struct SummaryRow {
 
 /// Unique partial index that keeps one creation event per source submission.
 const CREATION_SOURCE_UNIQUE_INDEX: &str = "event_ledger_creation_source_uidx";
+
+/// Maximum dispatch attempts before a retryable failure becomes
+/// `failed_permanent` (pilot policy; documented in architecture.md).
+pub const MAX_DISPATCH_ATTEMPTS: i32 = 5;
+
+/// Fixed backoff applied before a retryable row becomes claimable again
+/// (pilot policy; documented in architecture.md).
+pub const RETRY_BACKOFF_SECONDS: i64 = 60;
 
 impl EngineStore {
     /// Bundles connected PostgreSQL and Redis/Mongo adapters.
@@ -1632,6 +1660,153 @@ impl EngineStore {
         Ok(())
     }
 
+    /// Atomically leases dispatchable notification rows to the caller in one
+    /// statement: eligible rows (`pending` with no unmet retry time,
+    /// `retry_scheduled` past its backoff, or a `claimed` row whose lease
+    /// expired) are selected oldest-first with `FOR UPDATE SKIP LOCKED`,
+    /// flipped to `claimed`, and their attempt counter incremented. Rows
+    /// with an empty recipient are never claimable (no destination was
+    /// configured when the event was enqueued). `next_attempt_at` doubles as
+    /// the lease deadline for claimed rows. Memory stays bounded by the
+    /// caller-provided limit; nothing is cached in Redis.
+    pub async fn claim_notifications(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+        limit: u32,
+        lease_seconds: u32,
+    ) -> Result<Vec<ClaimedNotificationRecord>, ApiError> {
+        let now = Utc::now();
+        let lease_deadline = now + chrono::Duration::seconds(i64::from(lease_seconds));
+        let rows = sqlx::query_as::<_, ClaimedNotificationRow>(
+            "WITH eligible AS ( \
+                 SELECT c.outbox_id \
+                 FROM notification_outbox c \
+                 WHERE c.tenant_id = $1 AND c.factory_id = $2 \
+                   AND c.recipient <> '' \
+                   AND ( \
+                       (c.state = 'pending' AND (c.next_attempt_at IS NULL OR c.next_attempt_at <= $4::timestamptz)) \
+                       OR (c.state IN ('retry_scheduled', 'claimed') AND c.next_attempt_at <= $4::timestamptz) \
+                   ) \
+                 ORDER BY c.created_at ASC, c.outbox_id ASC \
+                 LIMIT $5 \
+                 FOR UPDATE SKIP LOCKED \
+             ), claimed AS ( \
+                 UPDATE notification_outbox o \
+                 SET state = 'claimed', \
+                     attempt_count = o.attempt_count + 1, \
+                     next_attempt_at = $3::timestamptz, \
+                     updated_at = $4::timestamptz \
+                 FROM eligible \
+                 WHERE o.outbox_id = eligible.outbox_id \
+                 RETURNING o.outbox_id, o.event_id, o.purpose, o.tenant_id, o.factory_id, \
+                           o.ticket_id, o.cycle_no, o.recipient, o.state, o.attempt_count, \
+                           o.next_attempt_at, o.last_error, o.created_at, o.updated_at \
+             ) \
+             SELECT claimed.outbox_id, claimed.event_id, claimed.purpose, claimed.tenant_id, \
+                    claimed.factory_id, claimed.ticket_id, t.asset_id, claimed.cycle_no, \
+                    claimed.recipient, claimed.state, claimed.attempt_count, \
+                    claimed.next_attempt_at, claimed.last_error, claimed.created_at, \
+                    claimed.updated_at \
+             FROM claimed \
+             JOIN tickets t ON t.tenant_id = claimed.tenant_id \
+                           AND t.factory_id = claimed.factory_id \
+                           AND t.id = claimed.ticket_id \
+             ORDER BY claimed.created_at ASC, claimed.outbox_id ASC",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .bind(lease_deadline)
+        .bind(now)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("claim notifications", err))?;
+        Ok(rows.into_iter().map(claimed_notification_record).collect())
+    }
+
+    /// Records a dispatcher outcome for one claimed row. `sent` closes the
+    /// row; `failed_permanent` closes it with the sanitized error; `retry`
+    /// schedules a new attempt after the fixed backoff unless the attempt
+    /// budget is exhausted, in which case the row becomes `failed_permanent`
+    /// in the same statement. A row that is not currently `claimed` is a
+    /// `409 dispatch_conflict`; a missing row is a `404`.
+    pub async fn record_dispatch_outcome(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+        outbox_id: Uuid,
+        result: &str,
+        error: Option<&str>,
+    ) -> Result<NotificationOutboxRecord, ApiError> {
+        let now = Utc::now();
+        let retry_from = now + chrono::Duration::seconds(RETRY_BACKOFF_SECONDS);
+        // The state transition itself lives in the SQL CASE below so that an
+        // exhausted retry budget fails permanently in the same statement.
+        let (next_attempt, last_error): (Option<DateTime<Utc>>, Option<String>) = match result {
+            "sent" => (None, None),
+            "failed_permanent" => (None, error.map(str::to_string)),
+            "retry" => (Some(retry_from), error.map(str::to_string)),
+            _ => {
+                return Err(ApiError::invalid_request(
+                    "result must be sent, retry, or failed_permanent",
+                ))
+            }
+        };
+
+        let row = sqlx::query_as::<_, NotificationOutboxRow>(
+            "UPDATE notification_outbox \
+             SET state = CASE \
+                     WHEN $5::text = 'sent' THEN 'sent' \
+                     WHEN $5::text = 'failed_permanent' THEN 'failed_permanent' \
+                     WHEN $5::text = 'retry' AND attempt_count >= $6 THEN 'failed_permanent' \
+                     ELSE 'retry_scheduled' \
+                 END, \
+                 next_attempt_at = CASE \
+                     WHEN $5::text = 'retry' AND attempt_count >= $6 \
+                         THEN NULL \
+                     WHEN $7::timestamptz IS NULL THEN NULL \
+                     ELSE $7::timestamptz \
+                 END, \
+                 last_error = $8, \
+                 updated_at = $4::timestamptz \
+             WHERE tenant_id = $1 AND factory_id = $2 AND outbox_id = $3 AND state = 'claimed' \
+             RETURNING outbox_id, event_id, purpose, tenant_id, factory_id, ticket_id, cycle_no, \
+                       recipient, state, attempt_count, next_attempt_at, last_error, \
+                       created_at, updated_at",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .bind(outbox_id)
+        .bind(now)
+        .bind(result)
+        .bind(MAX_DISPATCH_ATTEMPTS)
+        .bind(next_attempt)
+        .bind(last_error)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("record dispatch outcome", err))?;
+
+        let Some(row) = row else {
+            // Distinguish a missing row from a state conflict.
+            let exists = sqlx::query_scalar::<_, i32>(
+                "SELECT 1 FROM notification_outbox \
+                 WHERE tenant_id = $1 AND factory_id = $2 AND outbox_id = $3",
+            )
+            .bind(tenant_id)
+            .bind(factory_id)
+            .bind(outbox_id)
+            .fetch_optional(&self.pg)
+            .await
+            .map_err(|err| map_sqlx_error("check notification before outcome", err))?;
+            if exists.is_none() {
+                return Err(ApiError::not_found("notification not found"));
+            }
+            return Err(ApiError::dispatch_conflict(&outbox_id.to_string()));
+        };
+        Ok(notification_record(row))
+    }
+
     /// Computes the owner-summary ticket metrics for one factory in a single
     /// PostgreSQL aggregate query (no rows are buffered in application
     /// memory, and nothing is cached in Redis).
@@ -2276,6 +2451,26 @@ fn holiday_record(row: HolidayRow) -> HolidayRecord {
         holiday_date: row.holiday_date.format("%Y-%m-%d").to_string(),
         note: row.note,
         created_at: format_ts(row.created_at),
+    }
+}
+
+fn claimed_notification_record(row: ClaimedNotificationRow) -> ClaimedNotificationRecord {
+    ClaimedNotificationRecord {
+        outbox_id: row.outbox_id.to_string(),
+        event_id: row.event_id,
+        purpose: row.purpose,
+        tenant_id: row.tenant_id.to_string(),
+        factory_id: row.factory_id.to_string(),
+        ticket_id: row.ticket_id.to_string(),
+        asset_id: row.asset_id.to_string(),
+        cycle_no: row.cycle_no,
+        recipient: row.recipient,
+        state: row.state,
+        attempt_count: row.attempt_count,
+        next_attempt_at: format_ts(row.next_attempt_at.expect("claimed rows carry a lease deadline")),
+        last_error: row.last_error,
+        created_at: format_ts(row.created_at),
+        updated_at: format_ts(row.updated_at),
     }
 }
 
