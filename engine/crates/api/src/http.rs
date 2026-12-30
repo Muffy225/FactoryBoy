@@ -17,19 +17,21 @@ use factoryboy_infra::{
     actor_factory_roles, actor_memberships, assign_membership, authenticate_bearer_token,
     bootstrap_admin, constant_time_eq, create_actor, factory_exists, remove_membership,
     revoke_actor_tokens, rotate_actor_token, ApiError, AssetRecord, AuthenticatedActor,
-    CommandResponse, EngineStore,
-    FactoryRecord, RateLimitDecision, ReportSummaryRecord, TenantRecord, TicketSnapshot,
-    TimelineResponse,
+    CommandResponse, EngineStore, EscalationSettingsRecord, FactoryRecord, HolidayRecord,
+    NotificationRecipientRecord, RateLimitDecision, ReportSummaryRecord, TenantRecord,
+    TicketSnapshot, TimelineResponse, BusinessHourEntry,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::dto::{
-    encode_cursor, resolve_lifecycle_role, AssetByQrParams, BootstrapBody, CreateActorBody,
-    CreateAssetBody, CreateFactoryBody, CreateTenantBody, CreateTicketBody, ListAssetsParams,
+    encode_cursor, parse_holiday_date, resolve_lifecycle_role, AddHolidayBody, AssetByQrParams,
+    BootstrapBody, CreateActorBody, CreateAssetBody, CreateFactoryBody,
+    CreateNotificationRecipientBody, CreateTenantBody, CreateTicketBody, ListAssetsParams,
     ListFactoriesParams, ListNotificationsParams, ListTenantsParams, ListTicketsParams,
-    MembershipBody, ReportSummaryParams, TransitionBody, UpdateAssetQrBody,
+    MembershipBody, ReportSummaryParams, ReplaceBusinessHoursBody, TransitionBody,
+    UpdateAssetQrBody, UpsertEscalationSettingsBody,
 };
 
 /// Shared application state: the infrastructure store and local bootstrap secret.
@@ -534,6 +536,153 @@ async fn list_notifications(
     })))
 }
 
+/// Lists the configured notification recipients of one factory.
+async fn list_notification_recipients(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+) -> Result<Json<Value>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let recipients = state
+        .store
+        .list_notification_recipients(tenant_id, factory_id)
+        .await?;
+    Ok(Json(json!({ "recipients": recipients })))
+}
+
+/// Adds one notification recipient (admin-only configuration).
+async fn create_notification_recipient(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(body): ApiJson<CreateNotificationRecipientBody>,
+) -> Result<(StatusCode, Json<NotificationRecipientRecord>), HttpError> {
+    require_admin(&actor)?;
+    let cmd = body.into_command(tenant_id, factory_id)?;
+    let record = state.store.create_notification_recipient(cmd).await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+/// Removes one notification recipient (admin-only configuration).
+async fn delete_notification_recipient(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id, recipient_id)): ApiPath<(Uuid, Uuid, Uuid)>,
+) -> Result<Json<Value>, HttpError> {
+    require_admin(&actor)?;
+    state
+        .store
+        .delete_notification_recipient(tenant_id, factory_id, recipient_id)
+        .await?;
+    Ok(Json(json!({ "removed": true })))
+}
+
+/// Reads the per-factory escalation settings; 404 until configured.
+async fn get_escalation_settings(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+) -> Result<Json<EscalationSettingsRecord>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let record = state
+        .store
+        .get_escalation_settings(tenant_id, factory_id)
+        .await?
+        .ok_or_else(|| HttpError(ApiError::not_found("escalation settings not configured")))?;
+    Ok(Json(record))
+}
+
+/// Inserts or updates the per-factory escalation settings (admin-only).
+async fn upsert_escalation_settings(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(body): ApiJson<UpsertEscalationSettingsBody>,
+) -> Result<Json<EscalationSettingsRecord>, HttpError> {
+    require_admin(&actor)?;
+    let cmd = body.into_command(tenant_id, factory_id)?;
+    let record = state.store.upsert_escalation_settings(cmd).await?;
+    Ok(Json(record))
+}
+
+/// Lists the business-hour windows of one factory ordered by ISO weekday.
+async fn get_business_hours(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+) -> Result<Json<Value>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let entries = state
+        .store
+        .list_business_hours(tenant_id, factory_id)
+        .await?;
+    Ok(Json(json!({ "business_hours": entries })))
+}
+
+/// Replaces the full business-hours set of one factory (admin-only).
+async fn replace_business_hours(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(body): ApiJson<ReplaceBusinessHoursBody>,
+) -> Result<Json<Value>, HttpError> {
+    require_admin(&actor)?;
+    let cmd = body.into_command(tenant_id, factory_id)?;
+    let entries: Vec<BusinessHourEntry> = state.store.replace_business_hours(cmd).await?;
+    Ok(Json(json!({ "business_hours": entries })))
+}
+
+/// Lists the holidays of one factory ordered by date.
+async fn list_holidays(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+) -> Result<Json<Value>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let holidays = state.store.list_holidays(tenant_id, factory_id).await?;
+    Ok(Json(json!({ "holidays": holidays })))
+}
+
+/// Adds one factory-local holiday date (admin-only).
+async fn add_holiday(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(body): ApiJson<AddHolidayBody>,
+) -> Result<(StatusCode, Json<HolidayRecord>), HttpError> {
+    require_admin(&actor)?;
+    let cmd = body.into_command(tenant_id, factory_id)?;
+    let record = state.store.add_holiday(cmd).await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+/// Removes one factory-local holiday date (admin-only).
+async fn delete_holiday(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id, holiday_date)): ApiPath<(Uuid, Uuid, String)>,
+) -> Result<Json<Value>, HttpError> {
+    require_admin(&actor)?;
+    let date = parse_holiday_date(&holiday_date)?;
+    state
+        .store
+        .delete_holiday(tenant_id, factory_id, date)
+        .await?;
+    Ok(Json(json!({ "removed": true })))
+}
+
 /// Owner-summary ticket metrics, aggregated entirely in PostgreSQL and
 /// computed fresh per request (no Redis caching, no statics).
 async fn report_summary(
@@ -782,6 +931,30 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/notifications",
             get(list_notifications),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/notifications/recipients",
+            get(list_notification_recipients).post(create_notification_recipient),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/notifications/recipients/{recipient_id}",
+            delete(delete_notification_recipient),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/escalation-settings",
+            get(get_escalation_settings).put(upsert_escalation_settings),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/business-hours",
+            get(get_business_hours).put(replace_business_hours),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/holidays",
+            get(list_holidays).post(add_holiday),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/holidays/{holiday_date}",
+            delete(delete_holiday),
         )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/reports/summary",

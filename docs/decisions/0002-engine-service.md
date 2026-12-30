@@ -1,6 +1,6 @@
 # ADR 0002: Engine Service (Rust Core + C++ Transition Module) and Ownership
 
-- **Status:** Proposed (2026-12-29; local slice implemented and verified locally, with 2026-12-30 ticketing read/integrity, directory read/QR, and notification outbox/QR-replacement addenda)
+- **Status:** Proposed (2026-12-29; local slice implemented and verified locally, with 2026-12-30 ticketing read/integrity, directory read/QR, and notification outbox/QR-replacement addenda). Notification recipients, escalation threshold, business hours, and holidays moved to engine ownership for the pilot by [ADR 0003](0003-pilot-decisions.md) (2026-12-30); read the Baserow ownership row below as amended for the pilot.
 - **Date:** 2026-12-29
 - **Deciders:** FactoryBoy founder/product owner (to confirm)
 - **Related:** [Architecture](../architecture.md), [MVP scope](../mvp-scope.md), [ADR 0001](0001-stack.md), [Glossary](../../README.md#glossary)

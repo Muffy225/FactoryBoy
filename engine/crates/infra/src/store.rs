@@ -21,14 +21,16 @@ use crate::error::{
     is_unique_violation, map_sqlx_error, unique_violation_constraint, ApiError,
 };
 use crate::models::{
-    AcknowledgementStats, AssetListPage, AssetRecord, CommandResponse, CreateAssetCommand,
-    CreateFactoryCommand, CreateTenantCommand, CreateTicketCommand, CycleSnapshot,
-    FactoryListPage, FactoryRecord, ListAssetsQuery, ListCursor, ListFactoriesQuery,
-    ListNotificationsQuery, ListTenantsQuery, ListTicketsQuery, NotificationListPage,
-    NotificationOutboxRecord, OpenStatusCounts, OpenTicketStats, OutboxEvent,
-    RepeatBreakdownStats, ReportSummaryQuery, ReportSummaryRecord, ResolutionStats,
-    TenantListPage, TenantRecord, TicketListPage, TicketSnapshot, TicketSummary, TimelineResponse,
-    TransitionCommand,
+    AcknowledgementStats, AddHolidayCommand, AssetListPage, AssetRecord, BusinessHourEntry,
+    CommandResponse, CreateAssetCommand, CreateFactoryCommand, CreateNotificationRecipientCommand,
+    CreateTenantCommand, CreateTicketCommand, CycleSnapshot, EscalationSettingsRecord,
+    FactoryListPage, FactoryRecord, HolidayRecord, ListAssetsQuery, ListCursor,
+    ListFactoriesQuery, ListNotificationsQuery, ListTenantsQuery, ListTicketsQuery,
+    NotificationListPage, NotificationOutboxRecord, NotificationRecipientRecord, OpenStatusCounts,
+    OpenTicketStats, OutboxEvent, RepeatBreakdownStats, ReplaceBusinessHoursCommand,
+    ReportSummaryQuery, ReportSummaryRecord, ResolutionStats, TenantListPage, TenantRecord,
+    TicketListPage, TicketSnapshot, TicketSummary, TimelineResponse, TransitionCommand,
+    UpsertEscalationSettingsCommand,
 };
 use crate::mongo_store::MongoStore;
 use crate::redis_store::RedisStore;
@@ -158,6 +160,42 @@ struct NotificationOutboxRow {
     last_error: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct NotificationRecipientRow {
+    recipient_id: Uuid,
+    purpose: String,
+    channel: String,
+    destination: String,
+    display_name: String,
+    is_active: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct EscalationSettingsRow {
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    threshold_minutes: i32,
+    enabled: bool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct BusinessHourRow {
+    day_of_week: i16,
+    start_minute: i16,
+    end_minute: i16,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct HolidayRow {
+    holiday_date: chrono::NaiveDate,
+    note: String,
+    created_at: DateTime<Utc>,
 }
 
 /// Scalar aggregate outputs of the owner-summary query. Medians are null when
@@ -488,7 +526,7 @@ impl EngineStore {
                     .await
                     .map_err(|err| map_sqlx_error("insert projection outbox", err))?;
 
-                insert_notification_outbox(
+                enqueue_notifications(
                     &mut *tx,
                     &cmd.event_id,
                     "ticket.new",
@@ -841,7 +879,7 @@ impl EngineStore {
                 // A cycle-ending event puts the ticket back into `Reopened`,
                 // which re-arms the new/reopened notification for the new cycle.
                 if matches!(cmd.event_type, EventType::StillDown | EventType::Reopened) {
-                    insert_notification_outbox(
+                    enqueue_notifications(
                         &mut *tx,
                         &cmd.event_id,
                         "ticket.reopened",
@@ -1281,6 +1319,319 @@ impl EngineStore {
         })
     }
 
+    /// Creates one notification recipient row; the unique index keeps a
+    /// purpose/destination pair one-to-one within the factory.
+    pub async fn create_notification_recipient(
+        &self,
+        cmd: CreateNotificationRecipientCommand,
+    ) -> Result<NotificationRecipientRecord, ApiError> {
+        let factory_exists = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM factories WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("check factory existence", err))?;
+        if factory_exists.is_none() {
+            return Err(ApiError::not_found("factory not found"));
+        }
+
+        let now = Utc::now();
+        let insert = sqlx::query_as::<_, NotificationRecipientRow>(
+            "INSERT INTO notification_recipients \
+             (recipient_id, tenant_id, factory_id, purpose, channel, destination, display_name, \
+              is_active, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, 'whatsapp', $5, $6, true, $7, $7) \
+             RETURNING recipient_id, purpose, channel, destination, display_name, is_active, \
+                       created_at, updated_at",
+        )
+        .bind(Uuid::new_v4())
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .bind(&cmd.purpose)
+        .bind(&cmd.destination)
+        .bind(&cmd.display_name)
+        .bind(now)
+        .fetch_one(&self.pg)
+        .await;
+
+        let row = match insert {
+            Ok(row) => row,
+            Err(err) if is_unique_violation(&err) => {
+                return Err(ApiError::recipient_conflict(&cmd.purpose, &cmd.destination));
+            }
+            Err(err) => return Err(map_sqlx_error("create notification recipient", err)),
+        };
+        Ok(notification_recipient_record(row))
+    }
+
+    /// Lists every recipient row in one factory, inactive rows included.
+    pub async fn list_notification_recipients(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<Vec<NotificationRecipientRecord>, ApiError> {
+        let rows = sqlx::query_as::<_, NotificationRecipientRow>(
+            "SELECT recipient_id, purpose, channel, destination, display_name, is_active, \
+                    created_at, updated_at \
+             FROM notification_recipients \
+             WHERE tenant_id = $1 AND factory_id = $2 \
+             ORDER BY purpose ASC, destination ASC",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .fetch_all(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("list notification recipients", err))?;
+        Ok(rows
+            .into_iter()
+            .map(notification_recipient_record)
+            .collect())
+    }
+
+    /// Deletes one recipient row; a missing row is a 404.
+    pub async fn delete_notification_recipient(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+        recipient_id: Uuid,
+    ) -> Result<(), ApiError> {
+        let result = sqlx::query(
+            "DELETE FROM notification_recipients \
+             WHERE tenant_id = $1 AND factory_id = $2 AND recipient_id = $3",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .bind(recipient_id)
+        .execute(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("delete notification recipient", err))?;
+        if result.rows_affected() == 0 {
+            return Err(ApiError::not_found("recipient not found"));
+        }
+        Ok(())
+    }
+
+    /// Reads the per-factory escalation settings, when configured.
+    pub async fn get_escalation_settings(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<Option<EscalationSettingsRecord>, ApiError> {
+        let row = sqlx::query_as::<_, EscalationSettingsRow>(
+            "SELECT tenant_id, factory_id, threshold_minutes, enabled, created_at, updated_at \
+             FROM escalation_settings \
+             WHERE tenant_id = $1 AND factory_id = $2",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("get escalation settings", err))?;
+        Ok(row.map(escalation_settings_record))
+    }
+
+    /// Inserts or updates the per-factory escalation settings.
+    pub async fn upsert_escalation_settings(
+        &self,
+        cmd: UpsertEscalationSettingsCommand,
+    ) -> Result<EscalationSettingsRecord, ApiError> {
+        let factory_exists = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM factories WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("check factory existence", err))?;
+        if factory_exists.is_none() {
+            return Err(ApiError::not_found("factory not found"));
+        }
+
+        let now = Utc::now();
+        let row = sqlx::query_as::<_, EscalationSettingsRow>(
+            "INSERT INTO escalation_settings \
+             (tenant_id, factory_id, threshold_minutes, enabled, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $5) \
+             ON CONFLICT (tenant_id, factory_id) DO UPDATE SET \
+                 threshold_minutes = EXCLUDED.threshold_minutes, \
+                 enabled = EXCLUDED.enabled, \
+                 updated_at = EXCLUDED.updated_at \
+             RETURNING tenant_id, factory_id, threshold_minutes, enabled, created_at, updated_at",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .bind(cmd.threshold_minutes)
+        .bind(cmd.enabled)
+        .bind(now)
+        .fetch_one(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("upsert escalation settings", err))?;
+        Ok(escalation_settings_record(row))
+    }
+
+    /// Lists the business-hour windows of one factory ordered by ISO weekday.
+    pub async fn list_business_hours(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<Vec<BusinessHourEntry>, ApiError> {
+        let rows = sqlx::query_as::<_, BusinessHourRow>(
+            "SELECT day_of_week, start_minute, end_minute \
+             FROM business_hours \
+             WHERE tenant_id = $1 AND factory_id = $2 \
+             ORDER BY day_of_week ASC",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .fetch_all(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("list business hours", err))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| BusinessHourEntry {
+                day_of_week: row.day_of_week,
+                start_minute: row.start_minute,
+                end_minute: row.end_minute,
+            })
+            .collect())
+    }
+
+    /// Replaces the full business-hours set of one factory in one
+    /// transaction; an empty set clears all windows (escalation then never
+    /// fires, because evaluation requires configured business hours).
+    pub async fn replace_business_hours(
+        &self,
+        cmd: ReplaceBusinessHoursCommand,
+    ) -> Result<Vec<BusinessHourEntry>, ApiError> {
+        let factory_exists = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM factories WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("check factory existence", err))?;
+        if factory_exists.is_none() {
+            return Err(ApiError::not_found("factory not found"));
+        }
+
+        let mut tx = self
+            .pg
+            .begin()
+            .await
+            .map_err(|err| map_sqlx_error("begin replace business hours transaction", err))?;
+        sqlx::query("DELETE FROM business_hours WHERE tenant_id = $1 AND factory_id = $2")
+            .bind(cmd.tenant_id)
+            .bind(cmd.factory_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_sqlx_error("clear business hours", err))?;
+        for entry in &cmd.entries {
+            sqlx::query(
+                "INSERT INTO business_hours \
+                 (tenant_id, factory_id, day_of_week, start_minute, end_minute, created_at) \
+                 VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(cmd.tenant_id)
+            .bind(cmd.factory_id)
+            .bind(entry.day_of_week)
+            .bind(entry.start_minute)
+            .bind(entry.end_minute)
+            .bind(Utc::now())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| map_sqlx_error("insert business hours", err))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|err| map_sqlx_error("commit replace business hours", err))?;
+        // Read back through the list endpoint's own ordering.
+        self.list_business_hours(cmd.tenant_id, cmd.factory_id).await
+    }
+
+    /// Lists the holidays of one factory ordered by date.
+    pub async fn list_holidays(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<Vec<HolidayRecord>, ApiError> {
+        let rows = sqlx::query_as::<_, HolidayRow>(
+            "SELECT holiday_date, note, created_at \
+             FROM factory_holidays \
+             WHERE tenant_id = $1 AND factory_id = $2 \
+             ORDER BY holiday_date ASC",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .fetch_all(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("list holidays", err))?;
+        Ok(rows.into_iter().map(holiday_record).collect())
+    }
+
+    /// Adds one factory-local holiday date.
+    pub async fn add_holiday(&self, cmd: AddHolidayCommand) -> Result<HolidayRecord, ApiError> {
+        let factory_exists = sqlx::query_scalar::<_, i32>(
+            "SELECT 1 FROM factories WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .fetch_optional(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("check factory existence", err))?;
+        if factory_exists.is_none() {
+            return Err(ApiError::not_found("factory not found"));
+        }
+
+        let insert = sqlx::query_as::<_, HolidayRow>(
+            "INSERT INTO factory_holidays (tenant_id, factory_id, holiday_date, note, created_at) \
+             VALUES ($1, $2, $3, $4, $5) \
+             RETURNING holiday_date, note, created_at",
+        )
+        .bind(cmd.tenant_id)
+        .bind(cmd.factory_id)
+        .bind(cmd.holiday_date)
+        .bind(&cmd.note)
+        .bind(Utc::now())
+        .fetch_one(&self.pg)
+        .await;
+
+        let row = match insert {
+            Ok(row) => row,
+            Err(err) if is_unique_violation(&err) => {
+                let date_text = cmd.holiday_date.format("%Y-%m-%d").to_string();
+                return Err(ApiError::holiday_conflict(&date_text));
+            }
+            Err(err) => return Err(map_sqlx_error("add holiday", err)),
+        };
+        Ok(holiday_record(row))
+    }
+
+    /// Deletes one factory-local holiday date; a missing date is a 404.
+    pub async fn delete_holiday(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+        holiday_date: chrono::NaiveDate,
+    ) -> Result<(), ApiError> {
+        let result = sqlx::query(
+            "DELETE FROM factory_holidays \
+             WHERE tenant_id = $1 AND factory_id = $2 AND holiday_date = $3",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .bind(holiday_date)
+        .execute(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("delete holiday", err))?;
+        if result.rows_affected() == 0 {
+            return Err(ApiError::not_found("holiday not found"));
+        }
+        Ok(())
+    }
+
     /// Computes the owner-summary ticket metrics for one factory in a single
     /// PostgreSQL aggregate query (no rows are buffered in application
     /// memory, and nothing is cached in Redis).
@@ -1663,13 +2014,14 @@ async fn insert_outbox(
     Ok(())
 }
 
-/// Enqueues one notification outbox row inside the ticket transaction. The
+/// Inserts one notification outbox row inside the ticket transaction. The
 /// dedupe key `(event_id, purpose, recipient)` keeps replays and
 /// reconciliation scans from creating a second row.
 async fn insert_notification_outbox(
     conn: &mut PgConnection,
     event_id: &str,
     purpose: &str,
+    recipient: &str,
     tenant_id: Uuid,
     factory_id: Uuid,
     ticket_id: Uuid,
@@ -1679,8 +2031,8 @@ async fn insert_notification_outbox(
     sqlx::query(
         "INSERT INTO notification_outbox \
          (outbox_id, event_id, purpose, tenant_id, factory_id, ticket_id, cycle_no, \
-          created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) \
+          recipient, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) \
          ON CONFLICT (event_id, purpose, recipient) DO NOTHING",
     )
     .bind(Uuid::new_v4())
@@ -1690,9 +2042,62 @@ async fn insert_notification_outbox(
     .bind(factory_id)
     .bind(ticket_id)
     .bind(cycle_no)
+    .bind(recipient)
     .bind(now)
     .execute(&mut *conn)
     .await?;
+    Ok(())
+}
+
+/// Resolves the active destinations for one purpose in one factory inside
+/// the caller's transaction, so enqueue and configuration are consistent.
+async fn active_notification_destinations(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    purpose: &str,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT destination FROM notification_recipients \
+         WHERE tenant_id = $1 AND factory_id = $2 AND purpose = $3 AND is_active \
+         ORDER BY destination ASC",
+    )
+    .bind(tenant_id)
+    .bind(factory_id)
+    .bind(purpose)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+/// Enqueues notification rows for one purpose inside the ticket
+/// transaction: one row per configured active recipient, or a single
+/// empty-recipient row when none are configured (kept visible as
+/// unaddressed rather than silently dropping the notification).
+async fn enqueue_notifications(
+    conn: &mut PgConnection,
+    event_id: &str,
+    purpose: &str,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    ticket_id: Uuid,
+    cycle_no: i32,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let destinations =
+        active_notification_destinations(conn, tenant_id, factory_id, purpose).await?;
+    if destinations.is_empty() {
+        insert_notification_outbox(
+            conn, event_id, purpose, "", tenant_id, factory_id, ticket_id, cycle_no, now,
+        )
+        .await?;
+        return Ok(());
+    }
+    for destination in &destinations {
+        insert_notification_outbox(
+            conn, event_id, purpose, destination, tenant_id, factory_id, ticket_id, cycle_no, now,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -1839,6 +2244,38 @@ fn notification_record(row: NotificationOutboxRow) -> NotificationOutboxRecord {
         last_error: row.last_error,
         created_at: format_ts(row.created_at),
         updated_at: format_ts(row.updated_at),
+    }
+}
+
+fn notification_recipient_record(row: NotificationRecipientRow) -> NotificationRecipientRecord {
+    NotificationRecipientRecord {
+        recipient_id: row.recipient_id.to_string(),
+        purpose: row.purpose,
+        channel: row.channel,
+        destination: row.destination,
+        display_name: row.display_name,
+        is_active: row.is_active,
+        created_at: format_ts(row.created_at),
+        updated_at: format_ts(row.updated_at),
+    }
+}
+
+fn escalation_settings_record(row: EscalationSettingsRow) -> EscalationSettingsRecord {
+    EscalationSettingsRecord {
+        tenant_id: row.tenant_id.to_string(),
+        factory_id: row.factory_id.to_string(),
+        threshold_minutes: row.threshold_minutes,
+        enabled: row.enabled,
+        created_at: format_ts(row.created_at),
+        updated_at: format_ts(row.updated_at),
+    }
+}
+
+fn holiday_record(row: HolidayRow) -> HolidayRecord {
+    HolidayRecord {
+        holiday_date: row.holiday_date.format("%Y-%m-%d").to_string(),
+        note: row.note,
+        created_at: format_ts(row.created_at),
     }
 }
 

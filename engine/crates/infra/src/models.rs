@@ -392,6 +392,118 @@ pub struct NotificationListPage {
     pub next_before: Option<ListCursor>,
 }
 
+/// Notification recipient creation input after HTTP validation.
+#[derive(Debug, Clone)]
+pub struct CreateNotificationRecipientCommand {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Notification purpose (`ticket.new`, `ticket.reopened`, or `escalation`).
+    pub purpose: String,
+    /// Trimmed destination (E.164 phone number in production).
+    pub destination: String,
+    /// Trimmed display name; empty when not provided.
+    pub display_name: String,
+}
+
+/// Notification recipient row returned by the recipients endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationRecipientRecord {
+    /// Recipient row UUID string.
+    pub recipient_id: String,
+    /// Notification purpose (`ticket.new`, `ticket.reopened`, or `escalation`).
+    pub purpose: String,
+    /// Delivery channel (`whatsapp` in the pilot).
+    pub channel: String,
+    /// Delivery destination (E.164 phone number in production).
+    pub destination: String,
+    /// Human-readable label; empty when not provided.
+    pub display_name: String,
+    /// Whether recipient resolution includes this row.
+    pub is_active: bool,
+    /// RFC 3339 UTC creation time.
+    pub created_at: String,
+    /// RFC 3339 UTC last update time.
+    pub updated_at: String,
+}
+
+/// Escalation settings upsert input after HTTP validation.
+#[derive(Debug, Clone)]
+pub struct UpsertEscalationSettingsCommand {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Minutes an unacknowledged cycle may stay open (1..=10080).
+    pub threshold_minutes: i32,
+    /// Whether the single escalation rule is armed.
+    pub enabled: bool,
+}
+
+/// Escalation settings row returned by the escalation-settings endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EscalationSettingsRecord {
+    /// Tenant UUID string.
+    pub tenant_id: String,
+    /// Factory UUID string.
+    pub factory_id: String,
+    /// Minutes an unacknowledged cycle may stay open.
+    pub threshold_minutes: i32,
+    /// Whether the single escalation rule is armed.
+    pub enabled: bool,
+    /// RFC 3339 UTC creation time.
+    pub created_at: String,
+    /// RFC 3339 UTC last update time.
+    pub updated_at: String,
+}
+
+/// One local-time business-hour window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BusinessHourEntry {
+    /// ISO weekday: 1 (Monday) .. 7 (Sunday).
+    pub day_of_week: i16,
+    /// Minutes from local midnight marking the window start (inclusive).
+    pub start_minute: i16,
+    /// Minutes from local midnight marking the window end (exclusive).
+    pub end_minute: i16,
+}
+
+/// Business-hours replacement input after HTTP validation.
+#[derive(Debug, Clone)]
+pub struct ReplaceBusinessHoursCommand {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Full replacement window set, ordered by ISO weekday.
+    pub entries: Vec<BusinessHourEntry>,
+}
+
+/// Holiday creation input after HTTP validation.
+#[derive(Debug, Clone)]
+pub struct AddHolidayCommand {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Factory-local holiday date.
+    pub holiday_date: chrono::NaiveDate,
+    /// Trimmed note; empty when not provided.
+    pub note: String,
+}
+
+/// Holiday row returned by the holidays endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HolidayRecord {
+    /// Factory-local holiday date (`YYYY-MM-DD`).
+    pub holiday_date: String,
+    /// Human-readable note; empty when not provided.
+    pub note: String,
+    /// RFC 3339 UTC creation time.
+    pub created_at: String,
+}
+
 /// Query input for the owner-summary ticket metrics read.
 #[derive(Debug, Clone)]
 pub struct ReportSummaryQuery {

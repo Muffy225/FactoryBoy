@@ -4,12 +4,14 @@
 //! invalid_request`; workflow rejections (role/transition/state) are left to
 //! the core engine and ledger in the infrastructure layer.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use factoryboy_core::{ActorRole, EventType, ReopenReason, TicketStatus};
 use factoryboy_infra::{
-    ApiError, CreateAssetCommand, CreateFactoryCommand, CreateTenantCommand,
-    CreateTicketCommand, ListAssetsQuery, ListCursor, ListFactoriesQuery, ListNotificationsQuery,
-    ListTenantsQuery, ListTicketsQuery, ReportSummaryQuery, TransitionCommand,
+    ApiError, AddHolidayCommand, BusinessHourEntry, CreateAssetCommand, CreateFactoryCommand,
+    CreateNotificationRecipientCommand, CreateTenantCommand, CreateTicketCommand,
+    ListAssetsQuery, ListCursor, ListFactoriesQuery, ListNotificationsQuery, ListTenantsQuery,
+    ListTicketsQuery, ReplaceBusinessHoursCommand, ReportSummaryQuery, TransitionCommand,
+    UpsertEscalationSettingsCommand,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -624,6 +626,205 @@ impl UpdateAssetQrBody {
     /// Validates the replacement QR code.
     pub fn into_qr_code(self) -> Result<String, ApiError> {
         trim_non_empty(&self.qr_code, "qr_code", MAX_NAME_CHARS)
+    }
+}
+
+/// `POST .../notifications/recipients` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateNotificationRecipientBody {
+    /// Notification purpose the recipient subscribes to.
+    pub purpose: String,
+    /// Delivery destination (E.164 phone number in production).
+    pub destination: String,
+    /// Optional trimmed display name; empty when omitted.
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+impl CreateNotificationRecipientBody {
+    /// Validates purpose, destination, and display name into a command.
+    pub fn into_command(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<CreateNotificationRecipientCommand, ApiError> {
+        match self.purpose.as_str() {
+            "ticket.new" | "ticket.reopened" | "escalation" => {}
+            _ => {
+                return Err(ApiError::invalid_request(
+                    "purpose must be ticket.new, ticket.reopened, or escalation",
+                ))
+            }
+        }
+        let purpose = self.purpose;
+        let destination = trim_non_empty(&self.destination, "destination", MAX_NAME_CHARS)?;
+        let display_name = trim_optional(&self.display_name, "display_name", MAX_NAME_CHARS)?;
+        Ok(CreateNotificationRecipientCommand {
+            tenant_id,
+            factory_id,
+            purpose,
+            destination,
+            display_name,
+        })
+    }
+}
+
+/// `PUT .../escalation-settings` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertEscalationSettingsBody {
+    /// Minutes an unacknowledged cycle may stay open before escalation.
+    pub threshold_minutes: i32,
+    /// Whether the single escalation rule is armed.
+    pub enabled: bool,
+}
+
+impl UpsertEscalationSettingsBody {
+    /// Validates the threshold range into an upsert command.
+    pub fn into_command(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<UpsertEscalationSettingsCommand, ApiError> {
+        if !(1..=10080).contains(&self.threshold_minutes) {
+            return Err(ApiError::invalid_request(
+                "threshold_minutes must be between 1 and 10080",
+            ));
+        }
+        Ok(UpsertEscalationSettingsCommand {
+            tenant_id,
+            factory_id,
+            threshold_minutes: self.threshold_minutes,
+            enabled: self.enabled,
+        })
+    }
+}
+
+/// One business-hour window inside `PUT .../business-hours`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusinessHourEntryBody {
+    /// ISO weekday: 1 (Monday) .. 7 (Sunday).
+    pub day_of_week: i16,
+    /// Minutes from local midnight marking the window start (inclusive).
+    pub start_minute: i16,
+    /// Minutes from local midnight marking the window end (exclusive).
+    pub end_minute: i16,
+}
+
+/// `PUT .../business-hours` body: the full replacement set for one factory.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplaceBusinessHoursBody {
+    /// Complete window set; an empty list clears all windows.
+    pub entries: Vec<BusinessHourEntryBody>,
+}
+
+impl ReplaceBusinessHoursBody {
+    /// Validates every window and rejects duplicate weekdays.
+    pub fn into_command(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<ReplaceBusinessHoursCommand, ApiError> {
+        let mut entries: Vec<BusinessHourEntry> = Vec::with_capacity(self.entries.len());
+        for entry in self.entries {
+            if !(1..=7).contains(&entry.day_of_week) {
+                return Err(ApiError::invalid_request(
+                    "day_of_week must be between 1 (Monday) and 7 (Sunday)",
+                ));
+            }
+            if !(0..=1439).contains(&entry.start_minute) {
+                return Err(ApiError::invalid_request(
+                    "start_minute must be between 0 and 1439",
+                ));
+            }
+            if !(1..=1440).contains(&entry.end_minute) {
+                return Err(ApiError::invalid_request(
+                    "end_minute must be between 1 and 1440",
+                ));
+            }
+            if entry.end_minute <= entry.start_minute {
+                return Err(ApiError::invalid_request(
+                    "end_minute must be greater than start_minute",
+                ));
+            }
+            if entries
+                .iter()
+                .any(|existing| existing.day_of_week == entry.day_of_week)
+            {
+                return Err(ApiError::invalid_request(
+                    "entries must not repeat a day_of_week",
+                ));
+            }
+            entries.push(BusinessHourEntry {
+                day_of_week: entry.day_of_week,
+                start_minute: entry.start_minute,
+                end_minute: entry.end_minute,
+            });
+        }
+        Ok(ReplaceBusinessHoursCommand {
+            tenant_id,
+            factory_id,
+            entries,
+        })
+    }
+}
+
+/// `POST .../holidays` body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddHolidayBody {
+    /// Factory-local holiday date (`YYYY-MM-DD`).
+    pub holiday_date: String,
+    /// Optional trimmed note; empty when omitted.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl AddHolidayBody {
+    /// Validates the date and note into a command.
+    pub fn into_command(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<AddHolidayCommand, ApiError> {
+        let holiday_date = parse_holiday_date(&self.holiday_date)?;
+        let note = trim_optional(&self.note, "note", MAX_NAME_CHARS)?;
+        Ok(AddHolidayCommand {
+            tenant_id,
+            factory_id,
+            holiday_date,
+            note,
+        })
+    }
+}
+
+/// Parses a strict `YYYY-MM-DD` factory-local date.
+pub fn parse_holiday_date(raw: &str) -> Result<NaiveDate, ApiError> {
+    NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").map_err(|_| {
+        ApiError::invalid_request("holiday_date must be a valid YYYY-MM-DD date")
+    })
+}
+
+/// Trims an optional free-text field that may legitimately be empty.
+fn trim_optional(
+    raw: &Option<String>,
+    field: &str,
+    max_chars: usize,
+) -> Result<String, ApiError> {
+    match raw {
+        None => Ok(String::new()),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.chars().count() > max_chars {
+                return Err(ApiError::invalid_request(format!(
+                    "{field} must be 0..={max_chars} characters after trimming"
+                )));
+            }
+            Ok(trimmed.to_string())
+        }
     }
 }
 

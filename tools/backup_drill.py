@@ -53,6 +53,10 @@ TABLES = (
     "event_ledger",
     "projection_outbox",
     "notification_outbox",
+    "notification_recipients",
+    "escalation_settings",
+    "business_hours",
+    "factory_holidays",
     "actors",
     "actor_tokens",
     "factory_memberships",
@@ -208,15 +212,41 @@ def dump_database(dump_path: Path) -> None:
 
 
 def wait_scratch_ready() -> None:
+    """Wait until the scratch PostgreSQL's *final* server accepts TCP
+    connections. The image entrypoint first starts a temporary init server
+    that listens only on the unix socket, so a socket-based ``pg_isready``
+    can report ready during initialization and then watch the socket vanish
+    when the temporary server shuts down so the real one can start (observed
+    as ``the database system is shutting down`` or a missing socket). The
+    temporary server never listens on TCP, so ``-h 127.0.0.1`` only answers
+    once the final server is up; two consecutive successes guard against any
+    other restart edge.
+    """
     deadline = time.time() + READY_TIMEOUT_SECONDS
+    consecutive = 0
     while time.time() < deadline:
         proc = run(
-            ["docker", "exec", SCRATCH_NAME, "pg_isready", "-U", DB_USER, "-d", DB_NAME],
+            [
+                "docker",
+                "exec",
+                SCRATCH_NAME,
+                "pg_isready",
+                "-h",
+                "127.0.0.1",
+                "-U",
+                DB_USER,
+                "-d",
+                DB_NAME,
+            ],
             timeout=30.0,
         )
         if proc.returncode == 0:
-            ok(True, "scratch PostgreSQL is ready")
-            return
+            consecutive += 1
+            if consecutive >= 2:
+                ok(True, "scratch PostgreSQL is ready (final server, TCP probe)")
+                return
+        else:
+            consecutive = 0
         time.sleep(READY_INTERVAL_SECONDS)
     raise AssertionError(
         f"scratch container was not ready within {READY_TIMEOUT_SECONDS:.0f}s"

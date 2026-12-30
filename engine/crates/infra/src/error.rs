@@ -95,6 +95,27 @@ impl ApiError {
         )
     }
 
+    /// 409 `recipient_conflict`: this purpose/destination pair already has a
+    /// recipient row in this factory.
+    pub fn recipient_conflict(purpose: &str, destination: &str) -> Self {
+        Self::new(
+            409,
+            "recipient_conflict",
+            "destination already has a recipient row for this purpose in this factory",
+            json!({ "purpose": purpose, "destination": destination }),
+        )
+    }
+
+    /// 409 `holiday_conflict`: this date is already a holiday in this factory.
+    pub fn holiday_conflict(holiday_date: &str) -> Self {
+        Self::new(
+            409,
+            "holiday_conflict",
+            "holiday_date already exists in this factory",
+            json!({ "holiday_date": holiday_date }),
+        )
+    }
+
     /// 503 `dependency_unavailable`.
     pub fn dependency_unavailable(component: &str) -> Self {
         Self::new(

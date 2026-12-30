@@ -5085,6 +5085,446 @@ def run_suite() -> None:
         resp = http("GET", f"{summary_path}?{query}", token=admin_token)
         assert_error(resp, 400, "invalid_request", f"T17 summary {label}")
 
+    # ------------------------------------------------------------------ 18
+    section("18. Notification and escalation configuration")
+
+    admin_token = bootstrap_admin()
+    resp = http("POST", "/v1/tenants", tenant_payload(f"Tenant T18 {rid}"), token=admin_token)
+    CHECKS.eq(resp.status, 201, "T18 tenant created")
+    tenant_t18 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t18}/factories",
+        factory_payload(f"Factory T18 A {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T18 factory A created")
+    factory_t18 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t18}/factories",
+        factory_payload(f"Factory T18 B {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T18 factory B created (unconfigured)")
+    factory_t18_b = resp.json["id"]
+
+    t18_base_a = f"/v1/tenants/{tenant_t18}/factories/{factory_t18}"
+    t18_base_b = f"/v1/tenants/{tenant_t18}/factories/{factory_t18_b}"
+    t18_recipients = f"{t18_base_a}/notifications/recipients"
+
+    op_id = f"{prefix}-t18-op"
+    sup_id = f"{prefix}-t18-sup"
+    op_b_id = f"{prefix}-t18-opb"
+    op_token = ensure_actor_token(op_id)
+    ensure_membership(tenant_t18, factory_t18, op_id, "operator_reporter")
+    sup_token = ensure_actor_token(sup_id)
+    ensure_membership(tenant_t18, factory_t18, sup_id, "supervisor_technician")
+    op_b_token = ensure_actor_token(op_b_id)
+    ensure_membership(tenant_t18, factory_t18_b, op_b_id, "operator_reporter")
+    out_token = ensure_actor_token(f"{prefix}-t18-out")
+
+    # Recipient rows: two for ticket.new, one for ticket.reopened, one for
+    # escalation. Destinations are synthetic per-run values.
+    t18_tag = uuid.uuid4().hex[:8]
+    dest_new_1 = f"+9191{t18_tag}1"
+    dest_new_2 = f"+9191{t18_tag}2"
+    dest_reopened_1 = f"+9191{t18_tag}5"
+    dest_escalation_1 = f"+9191{t18_tag}9"
+
+    for label, purpose, dest in [
+        ("new-1", "ticket.new", dest_new_1),
+        ("new-2", "ticket.new", dest_new_2),
+        ("reopened-1", "ticket.reopened", dest_reopened_1),
+        ("escalation-1", "escalation", dest_escalation_1),
+    ]:
+        resp = http(
+            "POST",
+            t18_recipients,
+            {"purpose": purpose, "destination": dest, "display_name": f"T18 {label}"},
+            token=admin_token,
+        )
+        CHECKS.eq(resp.status, 201, f"T18 recipient {label} created")
+        CHECKS.eq(resp.json["purpose"], purpose, f"T18 recipient {label} purpose echo")
+        CHECKS.eq(resp.json["channel"], "whatsapp", f"T18 recipient {label} channel")
+        CHECKS.eq(resp.json["destination"], dest, f"T18 recipient {label} destination echo")
+        CHECKS.eq(resp.json["display_name"], f"T18 {label}", f"T18 recipient {label} name echo")
+        CHECKS.ok(resp.json["is_active"] is True, f"T18 recipient {label} active")
+
+    # Uniqueness is per (factory, purpose, destination): the same destination
+    # may serve a different purpose.
+    resp = http(
+        "POST",
+        t18_recipients,
+        {"purpose": "escalation", "destination": dest_new_1},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T18 escalation recipient reuses ticket.new destination")
+    escalation_reuse_id = resp.json["recipient_id"]
+    resp = http(
+        "POST",
+        t18_recipients,
+        {"purpose": "ticket.new", "destination": dest_new_1},
+        token=admin_token,
+    )
+    assert_error(resp, 409, "recipient_conflict", "T18 duplicate recipient rejected")
+
+    for label, body in [
+        ("bad purpose", {"purpose": "ticket.verified", "destination": dest_new_1}),
+        ("blank destination", {"purpose": "ticket.new", "destination": "   "}),
+        ("missing purpose", {"destination": dest_new_1}),
+        ("unknown field", {"purpose": "ticket.new", "destination": dest_new_1, "extra": 1}),
+    ]:
+        resp = http("POST", t18_recipients, body, token=admin_token)
+        assert_error(resp, 400, "invalid_request", f"T18 recipient {label}")
+
+    resp = http(
+        "POST",
+        t18_recipients,
+        {"purpose": "ticket.new", "destination": f"+9191{t18_tag}x"},
+        token=op_token,
+    )
+    assert_error(resp, 403, "forbidden", "T18 non-admin recipient create denied")
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t18}/factories/{uuid.uuid4()}/notifications/recipients",
+        {"purpose": "ticket.new", "destination": f"+9191{t18_tag}y"},
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T18 recipient unknown factory")
+
+    resp = http("GET", t18_recipients, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T18 recipients list status")
+    listed = [(r["purpose"], r["destination"]) for r in resp.json["recipients"]]
+    CHECKS.eq(
+        listed,
+        sorted(
+            [
+                ("escalation", dest_new_1),
+                ("escalation", dest_escalation_1),
+                ("ticket.new", dest_new_1),
+                ("ticket.new", dest_new_2),
+                ("ticket.reopened", dest_reopened_1),
+            ]
+        ),
+        "T18 recipients list content and order",
+    )
+    resp = http("GET", t18_recipients, token=op_token)
+    CHECKS.eq(resp.status, 200, "T18 member reads recipients")
+    resp = http("GET", t18_recipients, token=out_token)
+    assert_error(resp, 403, "forbidden", "T18 non-member recipients denied")
+    resp = http("GET", f"{t18_base_b}/notifications/recipients", token=op_token)
+    assert_error(resp, 403, "forbidden", "T18 factory B recipients isolated from A member")
+    resp = http("GET", f"{t18_base_b}/notifications/recipients", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T18 factory B recipients status")
+    CHECKS.eq(resp.json["recipients"], [], "T18 factory B has no recipients")
+
+    resp = http("DELETE", f"{t18_recipients}/{escalation_reuse_id}", token=op_token)
+    assert_error(resp, 403, "forbidden", "T18 non-admin recipient delete denied")
+    resp = http("DELETE", f"{t18_recipients}/{escalation_reuse_id}", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T18 recipient deleted")
+    CHECKS.eq(resp.json, {"removed": True}, "T18 recipient delete body")
+    resp = http("DELETE", f"{t18_recipients}/{escalation_reuse_id}", token=admin_token)
+    assert_error(resp, 404, "not_found", "T18 second recipient delete is 404")
+    resp = http("DELETE", f"{t18_recipients}/{uuid.uuid4()}", token=admin_token)
+    assert_error(resp, 404, "not_found", "T18 delete unknown recipient is 404")
+
+    # Escalation settings: 404 until configured, then upsert in place.
+    resp = http("GET", f"{t18_base_a}/escalation-settings", token=admin_token)
+    assert_error(resp, 404, "not_found", "T18 escalation settings unset is 404")
+    resp = http(
+        "PUT",
+        f"{t18_base_a}/escalation-settings",
+        {"threshold_minutes": 30, "enabled": True},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T18 escalation settings created")
+    CHECKS.eq(resp.json["threshold_minutes"], 30, "T18 escalation threshold echo")
+    CHECKS.ok(resp.json["enabled"] is True, "T18 escalation enabled echo")
+    CHECKS.eq(resp.json["tenant_id"], tenant_t18, "T18 escalation tenant echo")
+    CHECKS.eq(resp.json["factory_id"], factory_t18, "T18 escalation factory echo")
+    CHECKS.eq(resp.json["created_at"], resp.json["updated_at"], "T18 first upsert timestamps equal")
+
+    resp = http(
+        "PUT",
+        f"{t18_base_a}/escalation-settings",
+        {"threshold_minutes": 45, "enabled": False},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T18 escalation settings updated")
+    CHECKS.eq(resp.json["threshold_minutes"], 45, "T18 escalation threshold updated")
+    CHECKS.ok(resp.json["enabled"] is False, "T18 escalation disabled flag")
+    t18_updated_at = datetime.fromisoformat(resp.json["updated_at"].replace("Z", "+00:00"))
+    t18_created_at = datetime.fromisoformat(resp.json["created_at"].replace("Z", "+00:00"))
+    CHECKS.ok(t18_updated_at > t18_created_at, "T18 upsert bumps updated_at")
+
+    resp = http("GET", f"{t18_base_a}/escalation-settings", token=op_token)
+    CHECKS.eq(resp.status, 200, "T18 member reads escalation settings")
+    CHECKS.eq(resp.json["threshold_minutes"], 45, "T18 escalation settings persist")
+    resp = http("GET", f"{t18_base_a}/escalation-settings", token=out_token)
+    assert_error(resp, 403, "forbidden", "T18 non-member escalation settings denied")
+    resp = http("GET", f"{t18_base_b}/escalation-settings", token=admin_token)
+    assert_error(resp, 404, "not_found", "T18 factory B escalation settings unset")
+
+    for label, body in [
+        ("threshold zero", {"threshold_minutes": 0, "enabled": True}),
+        ("threshold over max", {"threshold_minutes": 10081, "enabled": True}),
+        ("threshold not integer", {"threshold_minutes": "abc", "enabled": True}),
+        ("missing enabled", {"threshold_minutes": 30}),
+        ("unknown field", {"threshold_minutes": 30, "enabled": True, "extra": 1}),
+    ]:
+        resp = http("PUT", f"{t18_base_a}/escalation-settings", body, token=admin_token)
+        assert_error(resp, 400, "invalid_request", f"T18 escalation settings {label}")
+    resp = http(
+        "PUT",
+        f"{t18_base_a}/escalation-settings",
+        {"threshold_minutes": 30, "enabled": True},
+        token=op_token,
+    )
+    assert_error(resp, 403, "forbidden", "T18 non-admin escalation settings denied")
+    resp = http(
+        "PUT",
+        f"/v1/tenants/{tenant_t18}/factories/{uuid.uuid4()}/escalation-settings",
+        {"threshold_minutes": 30, "enabled": True},
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T18 escalation settings unknown factory")
+
+    # Business hours: full-set replacement, ordered by ISO weekday.
+    resp = http("GET", f"{t18_base_a}/business-hours", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T18 business hours empty status")
+    CHECKS.eq(resp.json, {"business_hours": []}, "T18 business hours initially empty")
+
+    t18_hours = [
+        {"day_of_week": day, "start_minute": 540, "end_minute": 1080} for day in range(1, 6)
+    ]
+    resp = http("PUT", f"{t18_base_a}/business-hours", {"entries": t18_hours}, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T18 business hours replaced")
+    CHECKS.eq(resp.json, {"business_hours": t18_hours}, "T18 business hours echo")
+    resp = http("GET", f"{t18_base_a}/business-hours", token=op_token)
+    CHECKS.eq(resp.status, 200, "T18 member reads business hours")
+    CHECKS.eq(resp.json, {"business_hours": t18_hours}, "T18 business hours persist")
+
+    for label, entries in [
+        ("day zero", [{"day_of_week": 0, "start_minute": 540, "end_minute": 1080}]),
+        ("day eight", [{"day_of_week": 8, "start_minute": 540, "end_minute": 1080}]),
+        ("start too late", [{"day_of_week": 1, "start_minute": 1440, "end_minute": 1440}]),
+        ("end zero", [{"day_of_week": 1, "start_minute": 0, "end_minute": 0}]),
+        ("end past midnight", [{"day_of_week": 1, "start_minute": 0, "end_minute": 1441}]),
+        ("empty window", [{"day_of_week": 1, "start_minute": 600, "end_minute": 600}]),
+        ("reversed window", [{"day_of_week": 1, "start_minute": 1080, "end_minute": 540}]),
+        (
+            "duplicate day",
+            [
+                {"day_of_week": 2, "start_minute": 540, "end_minute": 1080},
+                {"day_of_week": 2, "start_minute": 600, "end_minute": 1200},
+            ],
+        ),
+    ]:
+        resp = http("PUT", f"{t18_base_a}/business-hours", {"entries": entries}, token=admin_token)
+        assert_error(resp, 400, "invalid_request", f"T18 business hours {label}")
+    resp = http("PUT", f"{t18_base_a}/business-hours", {}, token=admin_token)
+    assert_error(resp, 400, "invalid_request", "T18 business hours missing entries")
+
+    resp = http("PUT", f"{t18_base_a}/business-hours", {"entries": []}, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T18 business hours cleared")
+    CHECKS.eq(resp.json, {"business_hours": []}, "T18 business hours clear echo")
+    resp = http("PUT", f"{t18_base_a}/business-hours", {"entries": t18_hours}, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T18 business hours restored")
+    resp = http("PUT", f"{t18_base_a}/business-hours", {"entries": t18_hours}, token=op_token)
+    assert_error(resp, 403, "forbidden", "T18 non-admin business hours denied")
+    resp = http("GET", f"{t18_base_a}/business-hours", token=out_token)
+    assert_error(resp, 403, "forbidden", "T18 non-member business hours denied")
+    resp = http(
+        "PUT",
+        f"/v1/tenants/{tenant_t18}/factories/{uuid.uuid4()}/business-hours",
+        {"entries": t18_hours},
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T18 business hours unknown factory")
+
+    # Holidays: factory-local dates with strict YYYY-MM-DD validation.
+    resp = http("GET", f"{t18_base_a}/holidays", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T18 holidays empty status")
+    CHECKS.eq(resp.json, {"holidays": []}, "T18 holidays initially empty")
+
+    resp = http(
+        "POST",
+        f"{t18_base_a}/holidays",
+        {"holiday_date": "2027-01-26", "note": "Republic Day"},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T18 holiday created")
+    CHECKS.eq(resp.json["holiday_date"], "2027-01-26", "T18 holiday date echo")
+    CHECKS.eq(resp.json["note"], "Republic Day", "T18 holiday note echo")
+    resp = http("POST", f"{t18_base_a}/holidays", {"holiday_date": "2027-01-26"}, token=admin_token)
+    assert_error(resp, 409, "holiday_conflict", "T18 duplicate holiday rejected")
+    resp = http("POST", f"{t18_base_a}/holidays", {"holiday_date": "2027-10-02", "note": ""}, token=admin_token)
+    CHECKS.eq(resp.status, 201, "T18 second holiday created")
+    CHECKS.eq(resp.json["note"], "", "T18 holiday default note is empty")
+
+    for label, body in [
+        ("impossible date", {"holiday_date": "2027-02-30"}),
+        ("wrong format", {"holiday_date": "26-01-2027"}),
+        ("not a date", {"holiday_date": "soon"}),
+        ("missing date", {"note": "x"}),
+        ("long note", {"holiday_date": "2027-03-05", "note": "n" * 201}),
+        ("unknown field", {"holiday_date": "2027-03-05", "note": "x", "extra": 1}),
+    ]:
+        resp = http("POST", f"{t18_base_a}/holidays", body, token=admin_token)
+        assert_error(resp, 400, "invalid_request", f"T18 holiday {label}")
+
+    resp = http("GET", f"{t18_base_a}/holidays", token=op_token)
+    CHECKS.eq(resp.status, 200, "T18 member reads holidays")
+    CHECKS.eq(
+        [h["holiday_date"] for h in resp.json["holidays"]],
+        ["2027-01-26", "2027-10-02"],
+        "T18 holidays listed in date order",
+    )
+    resp = http("GET", f"{t18_base_a}/holidays", token=out_token)
+    assert_error(resp, 403, "forbidden", "T18 non-member holidays denied")
+    resp = http("POST", f"{t18_base_a}/holidays", {"holiday_date": "2027-03-05"}, token=op_token)
+    assert_error(resp, 403, "forbidden", "T18 non-admin holiday denied")
+    resp = http("DELETE", f"{t18_base_a}/holidays/2027-01-26", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T18 holiday deleted")
+    CHECKS.eq(resp.json, {"removed": True}, "T18 holiday delete body")
+    resp = http("DELETE", f"{t18_base_a}/holidays/2027-01-26", token=admin_token)
+    assert_error(resp, 404, "not_found", "T18 second holiday delete is 404")
+    resp = http("DELETE", f"{t18_base_a}/holidays/not-a-date", token=admin_token)
+    assert_error(resp, 400, "invalid_request", "T18 holiday delete bad date")
+    resp = http("GET", f"{t18_base_b}/holidays", token=admin_token)
+    CHECKS.eq(resp.json, {"holidays": []}, "T18 factory B holidays isolated")
+
+    # Direct SQL duplicates prove the unique indexes back the API's 409s.
+    proc = psql_expect_error(
+        "INSERT INTO notification_recipients "
+        "(recipient_id, tenant_id, factory_id, purpose, channel, destination, "
+        " display_name, is_active, created_at, updated_at) VALUES ("
+        f"gen_random_uuid(), '{tenant_t18}', '{factory_t18}', 'ticket.new', 'whatsapp', "
+        f"'{dest_new_1}', '', true, now(), now())"
+    )
+    CHECKS.ok(proc.returncode != 0, "T18 recipient unique index rejects direct duplicate")
+    CHECKS.ok(
+        "duplicate key" in (proc.stdout + proc.stderr),
+        "T18 recipient duplicate is a unique violation",
+    )
+    proc = psql_expect_error(
+        "INSERT INTO escalation_settings "
+        "(tenant_id, factory_id, threshold_minutes, enabled, created_at, updated_at) VALUES ("
+        f"'{tenant_t18}', '{factory_t18}', 30, true, now(), now())"
+    )
+    CHECKS.ok(proc.returncode != 0, "T18 escalation settings PK rejects direct duplicate")
+
+    # Recipient resolution at enqueue time: one outbox row per configured
+    # ticket.new recipient; replays stay deduplicated.
+    resp = http(
+        "POST",
+        f"{t18_base_a}/assets",
+        asset_payload(f"Asset T18 A1 {rid}", f"qr-t18-a1-{rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T18 asset A1 created")
+    t18_asset_a1 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"{t18_base_b}/assets",
+        asset_payload(f"Asset T18 B1 {rid}", f"qr-t18-b1-{rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T18 asset B1 created")
+    t18_asset_b1 = resp.json["id"]
+
+    t18_create = ticket_payload(
+        f"{prefix}-t18-new", t18_asset_a1, "operator_reporter", ts(7410), op_id
+    )
+    resp = http("POST", f"{t18_base_a}/tickets", t18_create, token=op_token)
+    CHECKS.eq(resp.status, 201, "T18 ticket created in configured factory")
+    ticket_t18 = resp.json["ticket"]["id"]
+    resp = http("POST", f"{t18_base_a}/tickets", t18_create, token=op_token)
+    CHECKS.eq(resp.status, 200, "T18 ticket create replay status")
+    CHECKS.ok(resp.json.get("replayed") is True, "T18 ticket create replayed")
+
+    resp = http("GET", f"{t18_base_a}/notifications?ticket_id={ticket_t18}", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T18 notifications for ticket status")
+    rows = resp.json["notifications"]
+    CHECKS.eq(len(rows), 2, "T18 one row per configured recipient")
+    CHECKS.eq(
+        sorted((r["purpose"], r["recipient"]) for r in rows),
+        [("ticket.new", dest_new_1), ("ticket.new", dest_new_2)],
+        "T18 recipients resolved into outbox rows",
+    )
+    CHECKS.ok(all(r["state"] == "pending" for r in rows), "T18 resolved rows pending")
+    CHECKS.ok(all(r["attempt_count"] == 0 for r in rows), "T18 resolved rows unattempted")
+
+    # Still Down enqueues ticket.reopened rows for that purpose's recipients.
+    resp = post_transition(
+        tenant_t18,
+        factory_t18,
+        ticket_t18,
+        trans_payload(
+            f"{prefix}-t18-ack",
+            "ticket.acknowledged",
+            "supervisor_technician",
+            "New",
+            1,
+            ts(7420),
+            sup_id,
+        ),
+    )
+    CHECKS.eq(resp.status, 200, "T18 ticket acknowledged")
+    resp = post_transition(
+        tenant_t18,
+        factory_t18,
+        ticket_t18,
+        trans_payload(
+            f"{prefix}-t18-res",
+            "ticket.resolved",
+            "supervisor_technician",
+            "Acknowledged",
+            1,
+            ts(7430),
+            sup_id,
+        ),
+    )
+    CHECKS.eq(resp.status, 200, "T18 ticket resolved")
+    resp = post_transition(
+        tenant_t18,
+        factory_t18,
+        ticket_t18,
+        trans_payload(
+            f"{prefix}-t18-still",
+            "ticket.still_down",
+            "operator_reporter",
+            "Resolved",
+            1,
+            ts(7440),
+            op_id,
+        ),
+    )
+    CHECKS.eq(resp.status, 200, "T18 ticket still down")
+    resp = http("GET", f"{t18_base_a}/notifications?ticket_id={ticket_t18}", token=admin_token)
+    rows = resp.json["notifications"]
+    CHECKS.eq(len(rows), 3, "T18 still down adds one reopened row")
+    reopened_rows = [r for r in rows if r["purpose"] == "ticket.reopened"]
+    CHECKS.eq(len(reopened_rows), 1, "T18 single reopened row")
+    CHECKS.eq(reopened_rows[0]["recipient"], dest_reopened_1, "T18 reopened recipient resolved")
+    CHECKS.eq(reopened_rows[0]["cycle_no"], 2, "T18 reopened row is cycle 2")
+
+    # An unconfigured factory keeps the single empty-recipient row.
+    resp = http(
+        "POST",
+        f"{t18_base_b}/tickets",
+        ticket_payload(f"{prefix}-t18-b", t18_asset_b1, "operator_reporter", ts(7450), op_b_id),
+        token=op_b_token,
+    )
+    CHECKS.eq(resp.status, 201, "T18 ticket created in unconfigured factory")
+    ticket_t18_b = resp.json["ticket"]["id"]
+    resp = http("GET", f"{t18_base_b}/notifications?ticket_id={ticket_t18_b}", token=admin_token)
+    rows = resp.json["notifications"]
+    CHECKS.eq(len(rows), 1, "T18 unconfigured factory has one row")
+    CHECKS.eq(rows[0]["purpose"], "ticket.new", "T18 unconfigured row purpose")
+    CHECKS.ok(rows[0]["recipient"] is None, "T18 unconfigured row recipient is null")
+
 
 def main() -> int:
     try:
