@@ -9,7 +9,7 @@ use factoryboy_core::{ActorRole, EventType, ReopenReason, TicketStatus};
 use factoryboy_infra::{
     ApiError, CreateAssetCommand, CreateFactoryCommand, CreateTenantCommand,
     CreateTicketCommand, ListAssetsQuery, ListCursor, ListFactoriesQuery, ListNotificationsQuery,
-    ListTenantsQuery, ListTicketsQuery, TransitionCommand,
+    ListTenantsQuery, ListTicketsQuery, ReportSummaryQuery, TransitionCommand,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -137,14 +137,18 @@ pub fn resolve_lifecycle_role(
     }
 }
 
-fn parse_occurred_at(raw: &str) -> Result<DateTime<Utc>, ApiError> {
+fn parse_timestamp(raw: &str, field: &str) -> Result<DateTime<Utc>, ApiError> {
     DateTime::parse_from_rfc3339(raw)
         .map(|parsed| parsed.with_timezone(&Utc))
         .map_err(|_| {
-            ApiError::invalid_request(
-                "occurred_at must be a strict RFC 3339 timestamp with a timezone offset",
-            )
+            ApiError::invalid_request(format!(
+                "{field} must be a strict RFC 3339 timestamp with a timezone offset"
+            ))
         })
+}
+
+fn parse_occurred_at(raw: &str) -> Result<DateTime<Utc>, ApiError> {
+    parse_timestamp(raw, "occurred_at")
 }
 
 fn parse_actor_role(raw: &str) -> Result<ActorRole, ApiError> {
@@ -620,6 +624,46 @@ impl UpdateAssetQrBody {
     /// Validates the replacement QR code.
     pub fn into_qr_code(self) -> Result<String, ApiError> {
         trim_non_empty(&self.qr_code, "qr_code", MAX_NAME_CHARS)
+    }
+}
+
+/// Query parameters for `GET .../reports/summary`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportSummaryParams {
+    /// Optional point-in-time RFC 3339 timestamp; defaults to server now.
+    #[serde(default)]
+    pub as_of: Option<String>,
+    /// Required reporting lookback window in days (1..=3650). The window is
+    /// agreed at onboarding, so no default is assumed.
+    pub lookback_days: String,
+}
+
+impl ReportSummaryParams {
+    /// Validates the window and point-in-time into a store query.
+    pub fn into_query(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<ReportSummaryQuery, ApiError> {
+        let lookback_days: u64 = self.lookback_days.parse().map_err(|_| {
+            ApiError::invalid_request("lookback_days must be an integer between 1 and 3650")
+        })?;
+        if !(1..=3650).contains(&lookback_days) {
+            return Err(ApiError::invalid_request(
+                "lookback_days must be an integer between 1 and 3650",
+            ));
+        }
+        let as_of = match self.as_of {
+            None => Utc::now(),
+            Some(raw) => parse_timestamp(&raw, "as_of")?,
+        };
+        Ok(ReportSummaryQuery {
+            tenant_id,
+            factory_id,
+            as_of,
+            lookback_days: lookback_days as u32,
+        })
     }
 }
 

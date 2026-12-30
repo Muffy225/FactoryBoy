@@ -21,10 +21,12 @@ use crate::error::{
     is_unique_violation, map_sqlx_error, unique_violation_constraint, ApiError,
 };
 use crate::models::{
-    AssetListPage, AssetRecord, CommandResponse, CreateAssetCommand, CreateFactoryCommand,
-    CreateTenantCommand, CreateTicketCommand, CycleSnapshot, FactoryListPage, FactoryRecord,
-    ListAssetsQuery, ListCursor, ListFactoriesQuery, ListNotificationsQuery, ListTenantsQuery,
-    ListTicketsQuery, NotificationListPage, NotificationOutboxRecord, OutboxEvent,
+    AcknowledgementStats, AssetListPage, AssetRecord, CommandResponse, CreateAssetCommand,
+    CreateFactoryCommand, CreateTenantCommand, CreateTicketCommand, CycleSnapshot,
+    FactoryListPage, FactoryRecord, ListAssetsQuery, ListCursor, ListFactoriesQuery,
+    ListNotificationsQuery, ListTenantsQuery, ListTicketsQuery, NotificationListPage,
+    NotificationOutboxRecord, OpenStatusCounts, OpenTicketStats, OutboxEvent,
+    RepeatBreakdownStats, ReportSummaryQuery, ReportSummaryRecord, ResolutionStats,
     TenantListPage, TenantRecord, TicketListPage, TicketSnapshot, TicketSummary, TimelineResponse,
     TransitionCommand,
 };
@@ -156,6 +158,28 @@ struct NotificationOutboxRow {
     last_error: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+}
+
+/// Scalar aggregate outputs of the owner-summary query. Medians are null when
+/// their population is empty; everything else is a plain count.
+#[derive(Debug, Clone, FromRow)]
+struct SummaryRow {
+    ack_count: i64,
+    ack_median: Option<f64>,
+    res_count: i64,
+    res_median: Option<f64>,
+    open_count: i64,
+    open_median: Option<f64>,
+    open_oldest: Option<i64>,
+    n_new: i64,
+    n_acknowledged: i64,
+    n_resolved: i64,
+    n_reopened: i64,
+    n_verified: i64,
+    unacknowledged: i64,
+    repeat_count: i64,
+    repeat_tickets: i64,
+    repeat_assets: i64,
 }
 
 /// Unique partial index that keeps one creation event per source submission.
@@ -1254,6 +1278,109 @@ impl EngineStore {
         Ok(NotificationListPage {
             notifications: kept.iter().cloned().map(notification_record).collect(),
             next_before,
+        })
+    }
+
+    /// Computes the owner-summary ticket metrics for one factory in a single
+    /// PostgreSQL aggregate query (no rows are buffered in application
+    /// memory, and nothing is cached in Redis).
+    pub async fn report_summary(
+        &self,
+        query: ReportSummaryQuery,
+    ) -> Result<ReportSummaryRecord, ApiError> {
+        let window_from =
+            query.as_of - chrono::Duration::days(i64::from(query.lookback_days));
+        let row = sqlx::query_as::<_, SummaryRow>(
+            "WITH scoped AS ( \
+                 SELECT id AS ticket_id, asset_id, status, cycle_no \
+                 FROM tickets WHERE tenant_id = $1 AND factory_id = $2 \
+             ), window_cycles AS ( \
+                 SELECT tc.ticket_id, tc.opened_at, tc.acknowledged_at, tc.resolved_at, s.asset_id \
+                 FROM ticket_cycles tc JOIN scoped s ON s.ticket_id = tc.ticket_id \
+                 WHERE tc.opened_at >= $3 AND tc.opened_at <= $4 \
+             ), current_cycles AS ( \
+                 SELECT s.status, tc.opened_at, tc.acknowledged_at \
+                 FROM scoped s \
+                 JOIN ticket_cycles tc ON tc.ticket_id = s.ticket_id AND tc.cycle_no = s.cycle_no \
+             ), open_agg AS ( \
+                 SELECT \
+                     count(*) FILTER (WHERE status <> 'Verified') AS open_count, \
+                     percentile_cont(0.5) WITHIN GROUP ( \
+                         ORDER BY EXTRACT(EPOCH FROM ($4::timestamptz - opened_at))::double precision \
+                     ) FILTER (WHERE status <> 'Verified') AS open_median, \
+                     (max(EXTRACT(EPOCH FROM ($4::timestamptz - opened_at))) \
+                         FILTER (WHERE status <> 'Verified'))::bigint AS open_oldest, \
+                     count(*) FILTER (WHERE status = 'New') AS n_new, \
+                     count(*) FILTER (WHERE status = 'Acknowledged') AS n_acknowledged, \
+                     count(*) FILTER (WHERE status = 'Resolved') AS n_resolved, \
+                     count(*) FILTER (WHERE status = 'Reopened') AS n_reopened, \
+                     count(*) FILTER (WHERE status = 'Verified') AS n_verified, \
+                     count(*) FILTER (WHERE acknowledged_at IS NULL) AS unacknowledged \
+                 FROM current_cycles \
+             ), first_open AS ( \
+                 SELECT asset_id, MIN(opened_at) AS first_open \
+                 FROM window_cycles GROUP BY asset_id \
+             ), repeat_cycles AS ( \
+                 SELECT wc.ticket_id, wc.asset_id \
+                 FROM window_cycles wc JOIN first_open fo ON fo.asset_id = wc.asset_id \
+                 WHERE wc.opened_at > fo.first_open \
+             ) \
+             SELECT \
+                 (SELECT count(*) FROM window_cycles WHERE acknowledged_at IS NOT NULL) AS ack_count, \
+                 (SELECT percentile_cont(0.5) WITHIN GROUP ( \
+                     ORDER BY EXTRACT(EPOCH FROM (acknowledged_at - opened_at))::double precision \
+                 ) FROM window_cycles WHERE acknowledged_at IS NOT NULL) AS ack_median, \
+                 (SELECT count(*) FROM window_cycles WHERE resolved_at IS NOT NULL) AS res_count, \
+                 (SELECT percentile_cont(0.5) WITHIN GROUP ( \
+                     ORDER BY EXTRACT(EPOCH FROM (resolved_at - opened_at))::double precision \
+                 ) FROM window_cycles WHERE resolved_at IS NOT NULL) AS res_median, \
+                 o.open_count, o.open_median, o.open_oldest, \
+                 o.n_new, o.n_acknowledged, o.n_resolved, o.n_reopened, o.n_verified, \
+                 o.unacknowledged, \
+                 (SELECT count(*) FROM repeat_cycles) AS repeat_count, \
+                 (SELECT count(DISTINCT ticket_id) FROM repeat_cycles) AS repeat_tickets, \
+                 (SELECT count(DISTINCT asset_id) FROM repeat_cycles) AS repeat_assets \
+             FROM open_agg o",
+        )
+        .bind(query.tenant_id)
+        .bind(query.factory_id)
+        .bind(window_from)
+        .bind(query.as_of)
+        .fetch_one(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("report summary", err))?;
+        Ok(ReportSummaryRecord {
+            tenant_id: query.tenant_id.to_string(),
+            factory_id: query.factory_id.to_string(),
+            as_of: format_ts(query.as_of),
+            lookback_days: query.lookback_days,
+            window_from: format_ts(window_from),
+            acknowledgement_time_seconds: AcknowledgementStats {
+                count: row.ack_count,
+                median_seconds: row.ack_median,
+                unacknowledged_cycles: row.unacknowledged,
+            },
+            resolution_time_seconds: ResolutionStats {
+                count: row.res_count,
+                median_seconds: row.res_median,
+            },
+            open_tickets: OpenTicketStats {
+                count: row.open_count,
+                median_age_seconds: row.open_median,
+                oldest_age_seconds: row.open_oldest,
+                by_status: OpenStatusCounts {
+                    new: row.n_new,
+                    acknowledged: row.n_acknowledged,
+                    resolved: row.n_resolved,
+                    reopened: row.n_reopened,
+                },
+            },
+            closed_tickets: row.n_verified,
+            repeat_breakdowns: RepeatBreakdownStats {
+                count: row.repeat_count,
+                affected_tickets: row.repeat_tickets,
+                affected_assets: row.repeat_assets,
+            },
         })
     }
 

@@ -4880,6 +4880,211 @@ def run_suite() -> None:
         "T16 outbox state CHECK rejects unknown states",
     )
 
+    # ------------------------------------------------------------------ 17
+    section("17. Owner-summary ticket metrics read API")
+
+    admin_token = bootstrap_admin()
+    resp = http(
+        "POST", "/v1/tenants", tenant_payload(f"Tenant T17 {rid}"), token=admin_token
+    )
+    CHECKS.eq(resp.status, 201, "T17 tenant created")
+    tenant_t17 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t17}/factories",
+        factory_payload(f"Factory T17 A {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T17 factory A created")
+    factory_t17 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t17}/factories",
+        factory_payload(f"Factory T17 B {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T17 empty factory B created")
+    factory_t17_b = resp.json["id"]
+
+    assets_t17_path = f"/v1/tenants/{tenant_t17}/factories/{factory_t17}/assets"
+    t17_asset_ids = []
+    for label in ("A1", "A2", "A3"):
+        resp = http(
+            "POST",
+            assets_t17_path,
+            asset_payload(f"Asset T17 {label} {rid}", f"qr-t17-{label}-{rid}"),
+            token=admin_token,
+        )
+        CHECKS.eq(resp.status, 201, f"T17 asset {label} created")
+        t17_asset_ids.append(resp.json["id"])
+    asset_t17_1, asset_t17_2, asset_t17_3 = t17_asset_ids
+
+    tickets_t17_path = f"/v1/tenants/{tenant_t17}/factories/{factory_t17}/tickets"
+    op_id = f"{prefix}-t17-op"
+    sup_id = f"{prefix}-t17-sup"
+
+    # Ticket A (asset 1): full happy path -> Verified (closed).
+    resp = http("POST", tickets_t17_path, ticket_payload(f"{prefix}-t17-a", asset_t17_1, "operator_reporter", ts(7000), op_id))
+    CHECKS.eq(resp.status, 201, "T17 ticket A created")
+    ticket_a = resp.json["ticket"]["id"]
+    resp = post_transition(tenant_t17, factory_t17, ticket_a, trans_payload(f"{prefix}-t17-a-ack", "ticket.acknowledged", "supervisor_technician", "New", 1, ts(7060), sup_id))
+    CHECKS.eq(resp.status, 200, "T17 ticket A acknowledged")
+    resp = post_transition(tenant_t17, factory_t17, ticket_a, trans_payload(f"{prefix}-t17-a-res", "ticket.resolved", "supervisor_technician", "Acknowledged", 1, ts(7120), sup_id))
+    CHECKS.eq(resp.status, 200, "T17 ticket A resolved")
+    resp = post_transition(tenant_t17, factory_t17, ticket_a, trans_payload(f"{prefix}-t17-a-ver", "ticket.verified", "operator_reporter", "Resolved", 1, ts(7180), op_id))
+    CHECKS.eq(resp.status, 200, "T17 ticket A verified")
+
+    # Ticket B (asset 2): ack + resolve, then Still Down opens cycle 2 (unacknowledged).
+    resp = http("POST", tickets_t17_path, ticket_payload(f"{prefix}-t17-b", asset_t17_2, "operator_reporter", ts(7005), op_id))
+    CHECKS.eq(resp.status, 201, "T17 ticket B created")
+    ticket_b = resp.json["ticket"]["id"]
+    resp = post_transition(tenant_t17, factory_t17, ticket_b, trans_payload(f"{prefix}-t17-b-ack", "ticket.acknowledged", "supervisor_technician", "New", 1, ts(7035), sup_id))
+    CHECKS.eq(resp.status, 200, "T17 ticket B acknowledged")
+    resp = post_transition(tenant_t17, factory_t17, ticket_b, trans_payload(f"{prefix}-t17-b-res", "ticket.resolved", "supervisor_technician", "Acknowledged", 1, ts(7095), sup_id))
+    CHECKS.eq(resp.status, 200, "T17 ticket B resolved")
+    resp = post_transition(tenant_t17, factory_t17, ticket_b, trans_payload(f"{prefix}-t17-b-still", "ticket.still_down", "operator_reporter", "Resolved", 1, ts(7150), op_id))
+    CHECKS.eq(resp.status, 200, "T17 ticket B still down")
+
+    # Ticket C (asset 3): left New (unacknowledged).
+    resp = http("POST", tickets_t17_path, ticket_payload(f"{prefix}-t17-c", asset_t17_3, "operator_reporter", ts(7010), op_id))
+    CHECKS.eq(resp.status, 201, "T17 ticket C created")
+
+    # Ticket D (asset 2 again): second breakdown cycle on the same asset.
+    resp = http("POST", tickets_t17_path, ticket_payload(f"{prefix}-t17-d", asset_t17_2, "operator_reporter", ts(7160), op_id))
+    CHECKS.eq(resp.status, 201, "T17 ticket D created")
+
+    # Ticket E (asset 1 again): acknowledged, awaiting resolution.
+    resp = http("POST", tickets_t17_path, ticket_payload(f"{prefix}-t17-e", asset_t17_1, "operator_reporter", ts(7170), op_id))
+    CHECKS.eq(resp.status, 201, "T17 ticket E created")
+    ticket_e = resp.json["ticket"]["id"]
+    resp = post_transition(tenant_t17, factory_t17, ticket_e, trans_payload(f"{prefix}-t17-e-ack", "ticket.acknowledged", "supervisor_technician", "New", 1, ts(7200), sup_id))
+    CHECKS.eq(resp.status, 200, "T17 ticket E acknowledged")
+
+    summary_path = f"/v1/tenants/{tenant_t17}/factories/{factory_t17}/reports/summary"
+    as_of_t17 = ts(7400)
+    window_from_t17 = utc_stamp(BASE_TIME + timedelta(seconds=7400 - 86400))
+
+    expected_summary = {
+        "tenant_id": tenant_t17,
+        "factory_id": factory_t17,
+        "as_of": as_of_t17,
+        "lookback_days": 1,
+        "window_from": window_from_t17,
+        # A c1 = 60s, B c1 = 30s, E c1 = 30s -> median 30; B c2/C/D unacknowledged.
+        "acknowledgement_time_seconds": {"count": 3, "median_seconds": 30, "unacknowledged_cycles": 3},
+        # A c1 = 120s, B c1 = 90s -> median 105.
+        "resolution_time_seconds": {"count": 2, "median_seconds": 105},
+        # Open: B c2 (250s), C (390s), D (240s), E (230s) -> median 245, oldest 390.
+        "open_tickets": {
+            "count": 4,
+            "median_age_seconds": 245,
+            "oldest_age_seconds": 390,
+            "by_status": {"new": 2, "acknowledged": 1, "resolved": 0, "reopened": 1},
+        },
+        "closed_tickets": 1,
+        # Asset 1: E after A. Asset 2: B c2 and D after B c1. -> 3 repeats, 3 tickets, 2 assets.
+        "repeat_breakdowns": {"count": 3, "affected_tickets": 3, "affected_assets": 2},
+    }
+
+    resp = http(
+        "GET",
+        f"{summary_path}?lookback_days=1&as_of={urllib.parse.quote(as_of_t17)}",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T17 summary status")
+    CHECKS.eq(resp.json, expected_summary, "T17 summary exact metrics")
+
+    resp_again = http(
+        "GET",
+        f"{summary_path}?lookback_days=1&as_of={urllib.parse.quote(as_of_t17)}",
+        token=admin_token,
+    )
+    CHECKS.eq(resp_again.status, 200, "T17 summary repeat call status")
+    CHECKS.eq(resp_again.json, expected_summary, "T17 summary is deterministic")
+
+    op_token = ensure_actor_token(op_id)
+    resp = http("GET", f"{summary_path}?lookback_days=1&as_of={urllib.parse.quote(as_of_t17)}", token=op_token)
+    CHECKS.eq(resp.status, 200, "T17 member reads summary")
+    CHECKS.eq(resp.json, expected_summary, "T17 member sees the same metrics")
+
+    # Default as_of (server now): counts and medians are unchanged; ages are
+    # measured to the server clock instead.
+    resp = http("GET", f"{summary_path}?lookback_days=1", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T17 summary default as_of status")
+    default_body = resp.json
+    CHECKS.eq(default_body["lookback_days"], 1, "T17 default as_of lookback echo")
+    CHECKS.ok(isinstance(default_body["as_of"], str) and default_body["as_of"].endswith("Z"), "T17 default as_of is RFC 3339 UTC")
+    CHECKS.eq(default_body["acknowledgement_time_seconds"], expected_summary["acknowledgement_time_seconds"], "T17 default as_of ack metrics")
+    CHECKS.eq(default_body["resolution_time_seconds"], expected_summary["resolution_time_seconds"], "T17 default as_of resolution metrics")
+    CHECKS.eq(default_body["closed_tickets"], 1, "T17 default as_of closed count")
+    CHECKS.eq(default_body["repeat_breakdowns"], expected_summary["repeat_breakdowns"], "T17 default as_of repeat metrics")
+    CHECKS.eq(default_body["open_tickets"]["count"], 4, "T17 default as_of open count")
+    CHECKS.eq(default_body["open_tickets"]["by_status"], expected_summary["open_tickets"]["by_status"], "T17 default as_of open statuses")
+    parsed_as_of = datetime.fromisoformat(default_body["as_of"].replace("Z", "+00:00"))
+    parsed_from = datetime.fromisoformat(default_body["window_from"].replace("Z", "+00:00"))
+    CHECKS.eq(int((parsed_as_of - parsed_from).total_seconds()), 86400, "T17 window length is lookback_days")
+
+    # Empty factory: zero counts with null medians and a fixed shape.
+    resp = http(
+        "GET",
+        f"/v1/tenants/{tenant_t17}/factories/{factory_t17_b}/reports/summary"
+        f"?lookback_days=7&as_of={urllib.parse.quote(as_of_t17)}",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T17 empty factory summary status")
+    CHECKS.eq(
+        resp.json,
+        {
+            "tenant_id": tenant_t17,
+            "factory_id": factory_t17_b,
+            "as_of": as_of_t17,
+            "lookback_days": 7,
+            "window_from": utc_stamp(BASE_TIME + timedelta(seconds=7400 - 7 * 86400)),
+            "acknowledgement_time_seconds": {"count": 0, "median_seconds": None, "unacknowledged_cycles": 0},
+            "resolution_time_seconds": {"count": 0, "median_seconds": None},
+            "open_tickets": {
+                "count": 0,
+                "median_age_seconds": None,
+                "oldest_age_seconds": None,
+                "by_status": {"new": 0, "acknowledged": 0, "resolved": 0, "reopened": 0},
+            },
+            "closed_tickets": 0,
+            "repeat_breakdowns": {"count": 0, "affected_tickets": 0, "affected_assets": 0},
+        },
+        "T17 empty factory summary exact shape",
+    )
+
+    # Authorization and scoping.
+    out_token = ensure_actor_token(f"{prefix}-t17-out")
+    resp = http("GET", f"{summary_path}?lookback_days=1", token=out_token)
+    assert_error(resp, 403, "forbidden", "T17 non-member summary denied")
+    resp = http(
+        "GET",
+        f"/v1/tenants/{tenant_t17}/factories/{uuid.uuid4()}/reports/summary?lookback_days=1",
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T17 summary unknown factory")
+    resp = http(
+        "GET",
+        f"/v1/tenants/{uuid.uuid4()}/factories/{factory_t17}/reports/summary?lookback_days=1",
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T17 summary wrong tenant")
+
+    # Strict query validation.
+    for label, query in [
+        ("missing lookback_days", ""),
+        ("missing lookback_days with as_of", f"as_of={urllib.parse.quote(as_of_t17)}"),
+        ("lookback zero", "lookback_days=0"),
+        ("lookback over max", "lookback_days=3651"),
+        ("lookback not integer", "lookback_days=abc"),
+        ("as_of without offset", "lookback_days=1&as_of=2026-12-30T12:00:00"),
+        ("as_of garbage", "lookback_days=1&as_of=not-a-time"),
+        ("unknown param", "lookback_days=1&foo=1"),
+    ]:
+        resp = http("GET", f"{summary_path}?{query}", token=admin_token)
+        assert_error(resp, 400, "invalid_request", f"T17 summary {label}")
+
 
 def main() -> int:
     try:

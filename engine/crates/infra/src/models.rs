@@ -392,6 +392,101 @@ pub struct NotificationListPage {
     pub next_before: Option<ListCursor>,
 }
 
+/// Query input for the owner-summary ticket metrics read.
+#[derive(Debug, Clone)]
+pub struct ReportSummaryQuery {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Point-in-time used for the reporting window and age computations.
+    pub as_of: chrono::DateTime<chrono::Utc>,
+    /// Reporting lookback window in days (1..=3650, validated by the HTTP layer).
+    pub lookback_days: u32,
+}
+
+/// Acknowledgement-time metrics for cycles opened inside the window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AcknowledgementStats {
+    /// Acknowledged cycles opened in the window.
+    pub count: i64,
+    /// Median `acknowledged_at - opened_at` in seconds; null when count is 0.
+    pub median_seconds: Option<f64>,
+    /// Current cycles not yet acknowledged (`New`/`Reopened`), window-independent.
+    pub unacknowledged_cycles: i64,
+}
+
+/// Resolution-time metrics for cycles opened inside the window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ResolutionStats {
+    /// Resolved (or later) cycles opened in the window.
+    pub count: i64,
+    /// Median `resolved_at - opened_at` in seconds; null when count is 0.
+    pub median_seconds: Option<f64>,
+}
+
+/// Current-status counts for open tickets (current cycle not `Verified`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpenStatusCounts {
+    /// Tickets currently in `New`.
+    pub new: i64,
+    /// Tickets currently in `Acknowledged`.
+    pub acknowledged: i64,
+    /// Tickets currently in `Resolved` (awaiting verification; still open).
+    pub resolved: i64,
+    /// Tickets currently in `Reopened` (awaiting fresh acknowledgement).
+    pub reopened: i64,
+}
+
+/// Open-ticket age metrics for the current cycles of non-`Verified` tickets.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OpenTicketStats {
+    /// Open tickets (current cycle not `Verified`).
+    pub count: i64,
+    /// Median `as_of - opened_at` in seconds; null when count is 0.
+    pub median_age_seconds: Option<f64>,
+    /// Oldest open age in seconds; null when count is 0.
+    pub oldest_age_seconds: Option<i64>,
+    /// Open tickets split by current status.
+    pub by_status: OpenStatusCounts,
+}
+
+/// Repeat-breakdown metrics inside the window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RepeatBreakdownStats {
+    /// Breakdown cycles opened after their asset's first cycle in the window.
+    pub count: i64,
+    /// Distinct tickets among those repeat cycles.
+    pub affected_tickets: i64,
+    /// Distinct assets with at least one repeat cycle.
+    pub affected_assets: i64,
+}
+
+/// Owner-summary ticket metrics for one factory, computed in PostgreSQL.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReportSummaryRecord {
+    /// Tenant UUID string.
+    pub tenant_id: String,
+    /// Factory UUID string.
+    pub factory_id: String,
+    /// RFC 3339 UTC point-in-time used for the summary.
+    pub as_of: String,
+    /// Reporting lookback window in days.
+    pub lookback_days: u32,
+    /// RFC 3339 UTC window start (`as_of - lookback_days`).
+    pub window_from: String,
+    /// Acknowledgement-time metrics.
+    pub acknowledgement_time_seconds: AcknowledgementStats,
+    /// Resolution-time metrics.
+    pub resolution_time_seconds: ResolutionStats,
+    /// Open-ticket metrics.
+    pub open_tickets: OpenTicketStats,
+    /// Tickets whose current cycle is `Verified` (the `Closed` reporting label).
+    pub closed_tickets: i64,
+    /// Repeat-breakdown metrics.
+    pub repeat_breakdowns: RepeatBreakdownStats,
+}
+
 /// PostgreSQL transactional outbox payload projected to MongoDB.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OutboxEvent {

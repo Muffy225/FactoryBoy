@@ -18,7 +18,8 @@ use factoryboy_infra::{
     bootstrap_admin, constant_time_eq, create_actor, factory_exists, remove_membership,
     revoke_actor_tokens, rotate_actor_token, ApiError, AssetRecord, AuthenticatedActor,
     CommandResponse, EngineStore,
-    FactoryRecord, RateLimitDecision, TenantRecord, TicketSnapshot, TimelineResponse,
+    FactoryRecord, RateLimitDecision, ReportSummaryRecord, TenantRecord, TicketSnapshot,
+    TimelineResponse,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -28,7 +29,7 @@ use crate::dto::{
     encode_cursor, resolve_lifecycle_role, AssetByQrParams, BootstrapBody, CreateActorBody,
     CreateAssetBody, CreateFactoryBody, CreateTenantBody, CreateTicketBody, ListAssetsParams,
     ListFactoriesParams, ListNotificationsParams, ListTenantsParams, ListTicketsParams,
-    MembershipBody, TransitionBody, UpdateAssetQrBody,
+    MembershipBody, ReportSummaryParams, TransitionBody, UpdateAssetQrBody,
 };
 
 /// Shared application state: the infrastructure store and local bootstrap secret.
@@ -533,6 +534,23 @@ async fn list_notifications(
     })))
 }
 
+/// Owner-summary ticket metrics, aggregated entirely in PostgreSQL and
+/// computed fresh per request (no Redis caching, no statics).
+async fn report_summary(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiQuery(params): ApiQuery<ReportSummaryParams>,
+) -> Result<Json<ReportSummaryRecord>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let query = params.into_query(tenant_id, factory_id)?;
+    let record = state.store.report_summary(query).await?;
+    Ok(Json(record))
+}
+
 async fn create_ticket(
     State(state): State<AppState>,
     AuthActor(actor): AuthActor,
@@ -764,6 +782,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/notifications",
             get(list_notifications),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/reports/summary",
+            get(report_summary),
         )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/tickets",
