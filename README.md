@@ -166,6 +166,7 @@ Roles are **proposed** and unverified. The local vertical slice has **local prot
 | [compose.yaml](compose.yaml) | Local synthetic-data stack: PostgreSQL, Redis, MongoDB, and API on loopback ports, with a local-only dev bootstrap value. |
 | [engine/Dockerfile](engine/Dockerfile) | Multi-stage local prototype image build for `factoryboy-api`. |
 | [engine/tests/e2e.py](engine/tests/e2e.py) | Stdlib end-to-end checks against the running local stack (sections 1–16, including T3 auth, ticket-list/integrity, directory/QR reads, and notification outbox/QR replacement checks). |
+| [SUUSERREADME.md](SUUSERREADME.md) | Owner's personal build guide and per-commit change log (kept current before every commit). |
 | [engine/native/engine/run_tests.ps1](engine/native/engine/run_tests.ps1) | PowerShell script to compile and run the C++ engine test suite. |
 
 These files are present and verified locally as a synthetic-data prototype only; they are not a pilot system.
