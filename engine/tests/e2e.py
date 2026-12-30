@@ -4477,6 +4477,409 @@ def run_suite() -> None:
         "T15 directory keyset indexes exist",
     )
 
+    # ------------------------------------------------------------------ 16
+    section("16. Notification outbox foundation and asset QR replacement")
+
+    admin_token = bootstrap_admin()
+    resp = http(
+        "POST", "/v1/tenants", tenant_payload(f"Tenant T16 {rid}"), token=admin_token
+    )
+    CHECKS.eq(resp.status, 201, "T16 tenant created")
+    tenant_t16 = resp.json["id"]
+    factory_t16_path = f"/v1/tenants/{tenant_t16}/factories"
+    resp = http(
+        "POST", factory_t16_path, factory_payload(f"Factory T16 A {rid}"), token=admin_token
+    )
+    CHECKS.eq(resp.status, 201, "T16 factory A created")
+    factory_t16 = resp.json["id"]
+    resp = http(
+        "POST", factory_t16_path, factory_payload(f"Factory T16 B {rid}"), token=admin_token
+    )
+    CHECKS.eq(resp.status, 201, "T16 factory B created")
+    factory_t16_b = resp.json["id"]
+
+    assets_t16_path = f"/v1/tenants/{tenant_t16}/factories/{factory_t16}/assets"
+    qr_a = f"qr-t16-a-{rid}"
+    qr_b = f"qr-t16-b-{rid}"
+    resp = http(
+        "POST", assets_t16_path, asset_payload(f"Asset T16 A {rid}", qr_a), token=admin_token
+    )
+    CHECKS.eq(resp.status, 201, "T16 asset A created")
+    asset_t16_a = resp.json
+    resp = http(
+        "POST", assets_t16_path, asset_payload(f"Asset T16 B {rid}", qr_b), token=admin_token
+    )
+    CHECKS.eq(resp.status, 201, "T16 asset B created")
+    asset_t16_b = resp.json
+
+    # Non-member actor for authorization checks (no membership anywhere).
+    other_actor = f"e2e-t16-other-{rid}"
+    other_token = ensure_actor_token(other_actor)
+
+    notifications_path = f"/v1/tenants/{tenant_t16}/factories/{factory_t16}/notifications"
+
+    # Ticket creation enqueues exactly one ticket.new notification in the
+    # same transaction; a replay of the same event enqueues nothing new.
+    e_new = f"{prefix}-t16-new"
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t16}/factories/{factory_t16}/tickets",
+        ticket_payload(e_new, asset_t16_a["id"], "operator_reporter", ts(7000), f"{prefix}-t16-op"),
+    )
+    CHECKS.eq(resp.status, 201, "T16 ticket created")
+    ticket_t16 = resp.json["ticket"]["id"]
+
+    resp = http("GET", notifications_path, token=admin_token)
+    CHECKS.eq(resp.status, 200, "T16 notifications list status")
+    CHECKS.eq(set(resp.json.keys()), {"notifications", "next_cursor"}, "T16 notifications shape")
+    rows = resp.json["notifications"]
+    CHECKS.eq(len(rows), 1, "T16 one ticket.new row after creation")
+    row = rows[0]
+    CHECKS.eq(set(row.keys()), {
+        "outbox_id", "event_id", "purpose", "tenant_id", "factory_id", "ticket_id",
+        "cycle_no", "recipient", "state", "attempt_count", "next_attempt_at",
+        "last_error", "created_at", "updated_at",
+    }, "T16 notification record shape")
+    CHECKS.eq(row["event_id"], e_new, "T16 notification event_id")
+    CHECKS.eq(row["purpose"], "ticket.new", "T16 notification purpose")
+    CHECKS.eq(row["ticket_id"], ticket_t16, "T16 notification ticket_id")
+    CHECKS.eq(row["cycle_no"], 1, "T16 notification cycle_no")
+    CHECKS.eq(row["state"], "pending", "T16 notification initial state")
+    CHECKS.eq(row["recipient"], None, "T16 notification recipient unresolved")
+    CHECKS.eq(row["attempt_count"], 0, "T16 notification attempt_count")
+    CHECKS.eq(row["next_attempt_at"], None, "T16 notification next_attempt_at")
+    CHECKS.eq(row["last_error"], None, "T16 notification last_error")
+
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t16}/factories/{factory_t16}/tickets",
+        ticket_payload(e_new, asset_t16_a["id"], "operator_reporter", ts(7000), f"{prefix}-t16-op"),
+    )
+    CHECKS.eq(resp.status, 200, "T16 create replay status")
+    CHECKS.eq(resp.json.get("replayed"), True, "T16 create replay flag")
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM notification_outbox "
+            f"WHERE tenant_id = '{tenant_t16}' AND factory_id = '{factory_t16}'"
+        ),
+        "1",
+        "T16 replay does not enqueue a second row",
+    )
+
+    # Rejected transitions are ledgered but never enqueue notifications.
+    e_reject = f"{prefix}-t16-reject"
+    resp = post_transition(
+        tenant_t16,
+        factory_t16,
+        ticket_t16,
+        trans_payload(
+            e_reject,
+            "ticket.acknowledged",
+            "operator_reporter",
+            "New",
+            1,
+            ts(7010),
+            f"{prefix}-t16-op",
+        ),
+    )
+    assert_error(resp, 403, "role_not_allowed", "T16 operator cannot acknowledge")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM notification_outbox WHERE event_id = '{e_reject}'"),
+        "0",
+        "T16 rejected transition enqueues no notification",
+    )
+
+    # Acknowledge/resolve enqueue nothing; Still Down re-arms ticket.reopened.
+    e_ack = f"{prefix}-t16-ack"
+    resp = post_transition(
+        tenant_t16,
+        factory_t16,
+        ticket_t16,
+        trans_payload(
+            e_ack,
+            "ticket.acknowledged",
+            "supervisor_technician",
+            "New",
+            1,
+            ts(7020),
+            f"{prefix}-t16-sup",
+        ),
+    )
+    CHECKS.eq(resp.status, 200, "T16 acknowledge applied")
+    e_resolve = f"{prefix}-t16-resolve"
+    resp = post_transition(
+        tenant_t16,
+        factory_t16,
+        ticket_t16,
+        trans_payload(
+            e_resolve,
+            "ticket.resolved",
+            "supervisor_technician",
+            "Acknowledged",
+            1,
+            ts(7030),
+            f"{prefix}-t16-sup",
+        ),
+    )
+    CHECKS.eq(resp.status, 200, "T16 resolve applied")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM notification_outbox WHERE event_id = '{e_ack}'"),
+        "0",
+        "T16 acknowledge enqueues no notification",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM notification_outbox WHERE event_id = '{e_resolve}'"),
+        "0",
+        "T16 resolve enqueues no notification",
+    )
+
+    e_still = f"{prefix}-t16-still"
+    resp = post_transition(
+        tenant_t16,
+        factory_t16,
+        ticket_t16,
+        trans_payload(
+            e_still,
+            "ticket.still_down",
+            "operator_reporter",
+            "Resolved",
+            1,
+            ts(7040),
+            f"{prefix}-t16-op",
+        ),
+    )
+    CHECKS.eq(resp.status, 200, "T16 still_down applied")
+    CHECKS.eq(
+        psql(
+            "SELECT purpose || '|' || state || '|' || cycle_no "
+            f"FROM notification_outbox WHERE event_id = '{e_still}'"
+        ),
+        "ticket.reopened|pending|2",
+        "T16 still_down enqueues ticket.reopened for the new cycle",
+    )
+
+    # A second ticket on the same asset after QR replacement still works.
+    qr_a_replacement = f"qr-t16-a-replacement-{rid}"
+    resp = http(
+        "PATCH",
+        f"{assets_t16_path}/{asset_t16_a['id']}",
+        {"qr_code": qr_a_replacement},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T16 QR replacement status")
+    replaced = resp.json
+    CHECKS.eq(replaced["id"], asset_t16_a["id"], "T16 QR replacement keeps asset id")
+    CHECKS.eq(replaced["qr_code"], qr_a_replacement, "T16 QR replacement updates qr_code")
+    CHECKS.eq(replaced["name"], asset_t16_a["name"], "T16 QR replacement keeps name")
+    CHECKS.eq(replaced["created_at"], asset_t16_a["created_at"], "T16 QR replacement keeps created_at")
+
+    e_new2 = f"{prefix}-t16-new2"
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t16}/factories/{factory_t16}/tickets",
+        ticket_payload(e_new2, asset_t16_a["id"], "operator_reporter", ts(7050), f"{prefix}-t16-op"),
+    )
+    CHECKS.eq(resp.status, 201, "T16 ticket on replaced-QR asset created")
+    ticket_t16_2 = resp.json["ticket"]["id"]
+
+    expected_notifications = psql(
+        "SELECT event_id FROM notification_outbox "
+        f"WHERE tenant_id = '{tenant_t16}' AND factory_id = '{factory_t16}' "
+        "ORDER BY created_at DESC, outbox_id DESC"
+    ).splitlines()
+    CHECKS.eq(len(expected_notifications), 3, "T16 factory has three notification rows")
+
+    # Filters, ordering, and keyset pagination.
+    resp = http("GET", notifications_path, token=admin_token)
+    CHECKS.eq(
+        [r["event_id"] for r in resp.json["notifications"]],
+        expected_notifications,
+        "T16 notifications order matches keyset",
+    )
+    resp = http("GET", f"{notifications_path}?state=pending", token=admin_token)
+    CHECKS.eq(
+        [r["event_id"] for r in resp.json["notifications"]],
+        expected_notifications,
+        "T16 state filter pending",
+    )
+    resp = http("GET", f"{notifications_path}?state=sent", token=admin_token)
+    CHECKS.eq(resp.json["notifications"], [], "T16 state filter sent is empty")
+    CHECKS.eq(resp.json["next_cursor"], None, "T16 empty page cursor null")
+    resp = http("GET", f"{notifications_path}?ticket_id={ticket_t16}", token=admin_token)
+    CHECKS.eq(
+        [r["event_id"] for r in resp.json["notifications"]],
+        [e for e in expected_notifications if e in (e_new, e_still)],
+        "T16 ticket filter",
+    )
+    resp = http("GET", f"{notifications_path}?limit=2", token=admin_token)
+    CHECKS.eq(
+        [r["event_id"] for r in resp.json["notifications"]],
+        expected_notifications[:2],
+        "T16 notifications page 1",
+    )
+    notif_cursor = resp.json["next_cursor"]
+    CHECKS.ok(
+        isinstance(notif_cursor, str) and notif_cursor.startswith("v1."),
+        "T16 notifications cursor",
+    )
+    resp = http(
+        "GET",
+        f"{notifications_path}?limit=2&cursor={urllib.parse.quote(notif_cursor)}",
+        token=admin_token,
+    )
+    CHECKS.eq(
+        [r["event_id"] for r in resp.json["notifications"]],
+        expected_notifications[2:],
+        "T16 notifications page 2",
+    )
+    CHECKS.eq(resp.json["next_cursor"], None, "T16 notifications last page cursor null")
+
+    for label, query in [
+        ("invalid state", "state=Pending"),
+        ("invalid ticket_id", "ticket_id=not-a-uuid"),
+        ("limit zero", "limit=0"),
+        ("bad cursor", "cursor=bad"),
+        ("unknown param", "foo=1"),
+    ]:
+        resp = http("GET", f"{notifications_path}?{query}", token=admin_token)
+        assert_error(resp, 400, "invalid_request", f"T16 notifications {label}")
+
+    # Authorization and scoping for notification reads.
+    resp = http(
+        "GET",
+        f"/v1/tenants/{tenant_t16}/factories/{factory_t16}/tickets",
+        token=other_token,
+    )
+    assert_error(resp, 403, "forbidden", "T16 non-member ticket list denied")
+    resp = http("GET", notifications_path, token=other_token)
+    assert_error(resp, 403, "forbidden", "T16 non-member notifications denied")
+    resp = http(
+        "GET",
+        f"/v1/tenants/{tenant_t16}/factories/{uuid.uuid4()}/notifications",
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T16 notifications unknown factory")
+    resp = http(
+        "GET",
+        f"/v1/tenants/{uuid.uuid4()}/factories/{factory_t16}/notifications",
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T16 notifications wrong tenant")
+
+    # QR replacement edge cases.
+    resp = http(
+        "GET",
+        f"{assets_t16_path}/by-qr?qr_code={urllib.parse.quote(qr_a)}",
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T16 old QR no longer resolves")
+    resp = http(
+        "GET",
+        f"{assets_t16_path}/by-qr?qr_code={urllib.parse.quote(qr_a_replacement)}",
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T16 replacement QR resolves")
+    CHECKS.eq(resp.json, replaced, "T16 replacement QR returns updated record")
+    resp = http(
+        "PATCH",
+        f"{assets_t16_path}/{asset_t16_a['id']}",
+        {"qr_code": qr_a_replacement},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T16 QR re-replacement with same value is idempotent")
+    CHECKS.eq(resp.json, replaced, "T16 QR re-replacement returns same record")
+    resp = http(
+        "PATCH",
+        f"{assets_t16_path}/{asset_t16_a['id']}",
+        {"qr_code": qr_b},
+        token=admin_token,
+    )
+    assert_error(resp, 409, "qr_code_conflict", "T16 QR replacement conflict")
+    resp = http(
+        "PATCH",
+        f"{assets_t16_path}/{asset_t16_a['id']}",
+        {"qr_code": f"  {qr_a_replacement}  "},
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 200, "T16 QR replacement trims input")
+    CHECKS.eq(resp.json["qr_code"], qr_a_replacement, "T16 trimmed replacement stored")
+    for label, payload in [
+        ("missing qr_code", {}),
+        ("empty qr_code", {"qr_code": "   "}),
+        ("overlong qr_code", {"qr_code": "A" * 201}),
+        ("unknown field", {"qr_code": qr_a_replacement, "name": "x"}),
+    ]:
+        resp = http(
+            "PATCH", f"{assets_t16_path}/{asset_t16_a['id']}", payload, token=admin_token
+        )
+        assert_error(resp, 400, "invalid_request", f"T16 QR replacement {label}")
+    resp = http(
+        "PATCH",
+        f"{assets_t16_path}/{asset_t16_a['id']}",
+        {"qr_code": f"qr-t16-c-{rid}"},
+        token=other_token,
+    )
+    assert_error(resp, 403, "forbidden", "T16 QR replacement requires admin")
+    resp = http(
+        "PATCH",
+        f"{assets_t16_path}/{uuid.uuid4()}",
+        {"qr_code": f"qr-t16-d-{rid}"},
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T16 QR replacement unknown asset")
+    resp = http(
+        "PATCH",
+        f"/v1/tenants/{tenant_t16}/factories/{factory_t16_b}/assets/{asset_t16_a['id']}",
+        {"qr_code": f"qr-t16-e-{rid}"},
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T16 QR replacement cross-factory asset")
+
+    # Database-level invariants for the notification outbox.
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM pg_indexes WHERE indexname IN ("
+            "'notification_outbox_dedupe_uidx',"
+            "'idx_notification_outbox_scope_created',"
+            "'idx_notification_outbox_state')"
+        ),
+        "3",
+        "T16 notification outbox indexes exist",
+    )
+    dup_attempt = psql_expect_error(
+        "INSERT INTO notification_outbox "
+        "(outbox_id, event_id, purpose, tenant_id, factory_id, ticket_id, cycle_no, created_at, updated_at) "
+        f"VALUES ('{uuid.uuid4()}', '{e_new}', 'ticket.new', "
+        f"'{tenant_t16}', '{factory_t16}', '{ticket_t16}', 1, now(), now())"
+    )
+    CHECKS.ok(
+        dup_attempt.returncode != 0
+        and "notification_outbox_dedupe_uidx" in (dup_attempt.stderr or ""),
+        "T16 dedupe key rejects a second row",
+    )
+    fk_attempt = psql_expect_error(
+        "INSERT INTO notification_outbox "
+        "(outbox_id, event_id, purpose, tenant_id, factory_id, ticket_id, cycle_no, created_at, updated_at) "
+        f"VALUES ('{uuid.uuid4()}', '{prefix}-t16-unknown-event', 'ticket.new', "
+        f"'{tenant_t16}', '{factory_t16}', '{ticket_t16}', 1, now(), now())"
+    )
+    CHECKS.ok(
+        fk_attempt.returncode != 0
+        and "notification_outbox_event_id_fkey" in (fk_attempt.stderr or ""),
+        "T16 outbox rows require a ledgered event",
+    )
+    state_attempt = psql_expect_error(
+        "INSERT INTO notification_outbox "
+        "(outbox_id, event_id, purpose, tenant_id, factory_id, ticket_id, cycle_no, state, created_at, updated_at) "
+        f"VALUES ('{uuid.uuid4()}', '{e_new2}', 'ticket.reopened', "
+        f"'{tenant_t16}', '{factory_t16}', '{ticket_t16_2}', 1, 'bogus', now(), now())"
+    )
+    CHECKS.ok(
+        state_attempt.returncode != 0
+        and "notification_outbox_state_check" in (state_attempt.stderr or ""),
+        "T16 outbox state CHECK rejects unknown states",
+    )
+
 
 def main() -> int:
     try:

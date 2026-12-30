@@ -23,9 +23,10 @@ use crate::error::{
 use crate::models::{
     AssetListPage, AssetRecord, CommandResponse, CreateAssetCommand, CreateFactoryCommand,
     CreateTenantCommand, CreateTicketCommand, CycleSnapshot, FactoryListPage, FactoryRecord,
-    ListAssetsQuery, ListCursor, ListFactoriesQuery, ListTenantsQuery, ListTicketsQuery,
-    OutboxEvent, TenantListPage, TenantRecord, TicketListPage, TicketSnapshot, TicketSummary,
-    TimelineResponse, TransitionCommand,
+    ListAssetsQuery, ListCursor, ListFactoriesQuery, ListNotificationsQuery, ListTenantsQuery,
+    ListTicketsQuery, NotificationListPage, NotificationOutboxRecord, OutboxEvent,
+    TenantListPage, TenantRecord, TicketListPage, TicketSnapshot, TicketSummary, TimelineResponse,
+    TransitionCommand,
 };
 use crate::mongo_store::MongoStore;
 use crate::redis_store::RedisStore;
@@ -137,6 +138,24 @@ struct LedgerRow {
     outcome: String,
     error_code: Option<String>,
     result: Json<Value>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+struct NotificationOutboxRow {
+    outbox_id: Uuid,
+    event_id: String,
+    purpose: String,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    ticket_id: Uuid,
+    cycle_no: i32,
+    recipient: String,
+    state: String,
+    attempt_count: i32,
+    next_attempt_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
 }
 
 /// Unique partial index that keeps one creation event per source submission.
@@ -444,6 +463,19 @@ impl EngineStore {
                 insert_outbox(&mut *tx, &outbox, received_at)
                     .await
                     .map_err(|err| map_sqlx_error("insert projection outbox", err))?;
+
+                insert_notification_outbox(
+                    &mut *tx,
+                    &cmd.event_id,
+                    "ticket.new",
+                    cmd.tenant_id,
+                    cmd.factory_id,
+                    ticket_id,
+                    cycle_no,
+                    received_at,
+                )
+                .await
+                .map_err(|err| map_sqlx_error("insert ticket.new notification", err))?;
 
                 tx.commit()
                     .await
@@ -782,6 +814,23 @@ impl EngineStore {
                     .await
                     .map_err(|err| map_sqlx_error("insert transition outbox", err))?;
 
+                // A cycle-ending event puts the ticket back into `Reopened`,
+                // which re-arms the new/reopened notification for the new cycle.
+                if matches!(cmd.event_type, EventType::StillDown | EventType::Reopened) {
+                    insert_notification_outbox(
+                        &mut *tx,
+                        &cmd.event_id,
+                        "ticket.reopened",
+                        cmd.tenant_id,
+                        cmd.factory_id,
+                        ticket.id,
+                        next_cycle_i32,
+                        received_at,
+                    )
+                    .await
+                    .map_err(|err| map_sqlx_error("insert ticket.reopened notification", err))?;
+                }
+
                 tx.commit()
                     .await
                     .map_err(|err| map_sqlx_error("commit allowed transition", err))?;
@@ -1081,6 +1130,37 @@ impl EngineStore {
         })
     }
 
+    /// Replaces an asset's QR code (damaged-label replacement). The QR value
+    /// stays one-to-one within the factory; a duplicate is a conflict.
+    pub async fn update_asset_qr(
+        &self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+        asset_id: Uuid,
+        qr_code: &str,
+    ) -> Result<AssetRecord, ApiError> {
+        let update = sqlx::query_as::<_, AssetRow>(
+            "UPDATE assets SET qr_code = $4 \
+             WHERE tenant_id = $1 AND factory_id = $2 AND id = $3 \
+             RETURNING id, tenant_id, factory_id, name, description, line, location, \
+                       criticality, qr_code, created_at",
+        )
+        .bind(tenant_id)
+        .bind(factory_id)
+        .bind(asset_id)
+        .bind(qr_code)
+        .fetch_optional(&self.pg)
+        .await;
+        let row = match update {
+            Ok(row) => row.ok_or_else(|| ApiError::not_found("asset not found"))?,
+            Err(err) if is_unique_violation(&err) => {
+                return Err(ApiError::qr_code_conflict(qr_code));
+            }
+            Err(err) => return Err(map_sqlx_error("update asset qr", err)),
+        };
+        Ok(asset_record(row))
+    }
+
     /// Lists assets in one factory ordered by `created_at DESC, id DESC`.
     pub async fn list_assets(
         &self,
@@ -1122,6 +1202,57 @@ impl EngineStore {
         };
         Ok(AssetListPage {
             assets: kept.iter().cloned().map(asset_record).collect(),
+            next_before,
+        })
+    }
+
+    /// Lists notification outbox rows in one factory ordered by
+    /// `created_at DESC, outbox_id DESC`.
+    pub async fn list_notifications(
+        &self,
+        query: ListNotificationsQuery,
+    ) -> Result<NotificationListPage, ApiError> {
+        let limit = query.limit.clamp(1, 100);
+        let fetch_limit = i64::from(limit) + 1;
+        let before_created_at = query.before.map(|cursor| cursor.created_at);
+        let before_id = query.before.map(|cursor| cursor.id);
+
+        let rows = sqlx::query_as::<_, NotificationOutboxRow>(
+            "SELECT outbox_id, event_id, purpose, tenant_id, factory_id, ticket_id, cycle_no, \
+                    recipient, state, attempt_count, next_attempt_at, last_error, \
+                    created_at, updated_at \
+             FROM notification_outbox \
+             WHERE tenant_id = $1 AND factory_id = $2 \
+               AND ($3::text IS NULL OR state = $3) \
+               AND ($4::uuid IS NULL OR ticket_id = $4) \
+               AND ($5::timestamptz IS NULL OR (created_at, outbox_id) < ($5, $6::uuid)) \
+             ORDER BY created_at DESC, outbox_id DESC \
+             LIMIT $7",
+        )
+        .bind(query.tenant_id)
+        .bind(query.factory_id)
+        .bind(query.state.as_deref())
+        .bind(query.ticket_id)
+        .bind(before_created_at)
+        .bind(before_id)
+        .bind(fetch_limit)
+        .fetch_all(&self.pg)
+        .await
+        .map_err(|err| map_sqlx_error("list notifications", err))?;
+
+        let keep = limit as usize;
+        let has_more = rows.len() > keep;
+        let kept = if has_more { &rows[..keep] } else { &rows[..] };
+        let next_before = if has_more {
+            kept.last().map(|row| ListCursor {
+                created_at: row.created_at,
+                id: row.outbox_id,
+            })
+        } else {
+            None
+        };
+        Ok(NotificationListPage {
+            notifications: kept.iter().cloned().map(notification_record).collect(),
             next_before,
         })
     }
@@ -1405,6 +1536,39 @@ async fn insert_outbox(
     Ok(())
 }
 
+/// Enqueues one notification outbox row inside the ticket transaction. The
+/// dedupe key `(event_id, purpose, recipient)` keeps replays and
+/// reconciliation scans from creating a second row.
+async fn insert_notification_outbox(
+    conn: &mut PgConnection,
+    event_id: &str,
+    purpose: &str,
+    tenant_id: Uuid,
+    factory_id: Uuid,
+    ticket_id: Uuid,
+    cycle_no: i32,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO notification_outbox \
+         (outbox_id, event_id, purpose, tenant_id, factory_id, ticket_id, cycle_no, \
+          created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) \
+         ON CONFLICT (event_id, purpose, recipient) DO NOTHING",
+    )
+    .bind(Uuid::new_v4())
+    .bind(event_id)
+    .bind(purpose)
+    .bind(tenant_id)
+    .bind(factory_id)
+    .bind(ticket_id)
+    .bind(cycle_no)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 async fn update_cycle_field(
     conn: &mut PgConnection,
     ticket_id: Uuid,
@@ -1525,6 +1689,29 @@ fn asset_record(row: AssetRow) -> AssetRecord {
         criticality: row.criticality,
         qr_code: row.qr_code,
         created_at: format_ts(row.created_at),
+    }
+}
+
+fn notification_record(row: NotificationOutboxRow) -> NotificationOutboxRecord {
+    NotificationOutboxRecord {
+        outbox_id: row.outbox_id.to_string(),
+        event_id: row.event_id,
+        purpose: row.purpose,
+        tenant_id: row.tenant_id.to_string(),
+        factory_id: row.factory_id.to_string(),
+        ticket_id: row.ticket_id.to_string(),
+        cycle_no: row.cycle_no,
+        recipient: if row.recipient.is_empty() {
+            None
+        } else {
+            Some(row.recipient)
+        },
+        state: row.state,
+        attempt_count: row.attempt_count,
+        next_attempt_at: row.next_attempt_at.map(format_ts),
+        last_error: row.last_error,
+        created_at: format_ts(row.created_at),
+        updated_at: format_ts(row.updated_at),
     }
 }
 

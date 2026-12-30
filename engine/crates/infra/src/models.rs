@@ -332,6 +332,66 @@ pub struct AssetListPage {
     pub next_before: Option<ListCursor>,
 }
 
+/// Query input for listing notification outbox rows in one factory.
+#[derive(Debug, Clone)]
+pub struct ListNotificationsQuery {
+    /// Tenant scope.
+    pub tenant_id: Uuid,
+    /// Factory scope.
+    pub factory_id: Uuid,
+    /// Optional exact dispatch-state filter.
+    pub state: Option<String>,
+    /// Optional ticket filter.
+    pub ticket_id: Option<Uuid>,
+    /// Page size, 1..=100 (validated by the HTTP layer).
+    pub limit: u32,
+    /// Exclusive keyset position; rows at or after the cursor are excluded.
+    pub before: Option<ListCursor>,
+}
+
+/// Notification outbox row returned by the notifications list endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationOutboxRecord {
+    /// Outbox row UUID string.
+    pub outbox_id: String,
+    /// Ledger event that enqueued this notification.
+    pub event_id: String,
+    /// Notification purpose (`ticket.new` or `ticket.reopened`).
+    pub purpose: String,
+    /// Tenant UUID string.
+    pub tenant_id: String,
+    /// Factory UUID string.
+    pub factory_id: String,
+    /// Ticket UUID string.
+    pub ticket_id: String,
+    /// Resulting cycle number of the enqueueing event.
+    pub cycle_no: i32,
+    /// Configured recipient; `None` until recipient configuration exists.
+    pub recipient: Option<String>,
+    /// Dispatch state (`pending`, `claimed`, `sent`, `retry_scheduled`,
+    /// `failed_permanent`, or `blocked`).
+    pub state: String,
+    /// Dispatch attempts recorded so far.
+    pub attempt_count: i32,
+    /// Next retry time, if scheduled.
+    pub next_attempt_at: Option<String>,
+    /// Sanitized last dispatch error, if any.
+    pub last_error: Option<String>,
+    /// RFC 3339 UTC enqueue time.
+    pub created_at: String,
+    /// RFC 3339 UTC last update time.
+    pub updated_at: String,
+}
+
+/// One page of notification outbox rows plus the next keyset position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationListPage {
+    /// Rows ordered by `created_at DESC, outbox_id DESC`.
+    pub notifications: Vec<NotificationOutboxRecord>,
+    /// Cursor for the next page; `None` when this page is the last.
+    pub next_before: Option<ListCursor>,
+}
+
 /// PostgreSQL transactional outbox payload projected to MongoDB.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OutboxEvent {

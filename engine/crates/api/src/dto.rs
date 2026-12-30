@@ -8,8 +8,8 @@ use chrono::{DateTime, Utc};
 use factoryboy_core::{ActorRole, EventType, ReopenReason, TicketStatus};
 use factoryboy_infra::{
     ApiError, CreateAssetCommand, CreateFactoryCommand, CreateTenantCommand,
-    CreateTicketCommand, ListAssetsQuery, ListCursor, ListFactoriesQuery, ListTenantsQuery,
-    ListTicketsQuery, TransitionCommand,
+    CreateTicketCommand, ListAssetsQuery, ListCursor, ListFactoriesQuery, ListNotificationsQuery,
+    ListTenantsQuery, ListTicketsQuery, TransitionCommand,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -547,6 +547,79 @@ impl AssetByQrParams {
             )
         })?;
         trim_non_empty(&raw, "qr_code", MAX_NAME_CHARS)
+    }
+}
+
+/// Query parameters for `GET .../notifications`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListNotificationsParams {
+    /// Optional exact dispatch-state filter.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Optional ticket UUID filter.
+    #[serde(default)]
+    pub ticket_id: Option<String>,
+    /// Optional page size (1..=100; default 50).
+    #[serde(default)]
+    pub limit: Option<String>,
+    /// Optional opaque keyset cursor from a previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+impl ListNotificationsParams {
+    /// Validates filters, limit, and cursor into a store query.
+    pub fn into_query(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+    ) -> Result<ListNotificationsQuery, ApiError> {
+        let state = match self.state {
+            None => None,
+            Some(raw) => Some(parse_notification_state(&raw)?),
+        };
+        let ticket_id = match self.ticket_id {
+            None => None,
+            Some(raw) => Some(
+                Uuid::parse_str(&raw)
+                    .map_err(|_| ApiError::invalid_request("ticket_id must be a UUID"))?,
+            ),
+        };
+        Ok(ListNotificationsQuery {
+            tenant_id,
+            factory_id,
+            state,
+            ticket_id,
+            limit: parse_list_limit(self.limit)?,
+            before: parse_list_cursor(self.cursor)?,
+        })
+    }
+}
+
+fn parse_notification_state(raw: &str) -> Result<String, ApiError> {
+    match raw {
+        "pending" | "claimed" | "sent" | "retry_scheduled" | "failed_permanent" | "blocked" => {
+            Ok(raw.to_string())
+        }
+        _ => Err(ApiError::invalid_request(
+            "state must be pending, claimed, sent, retry_scheduled, failed_permanent, or blocked",
+        )),
+    }
+}
+
+/// `PATCH .../assets/{asset_id}` body for damaged-QR-label replacement.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateAssetQrBody {
+    /// Replacement one-to-one QR code within the factory.
+    pub qr_code: String,
+}
+
+impl UpdateAssetQrBody {
+    /// Validates the replacement QR code.
+    pub fn into_qr_code(self) -> Result<String, ApiError> {
+        trim_non_empty(&self.qr_code, "qr_code", MAX_NAME_CHARS)
     }
 }
 

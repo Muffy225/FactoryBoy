@@ -1,6 +1,6 @@
 # ADR 0002: Engine Service (Rust Core + C++ Transition Module) and Ownership
 
-- **Status:** Proposed
+- **Status:** Proposed (2026-12-29; local slice implemented and verified locally, with 2026-12-30 ticketing read/integrity, directory read/QR, and notification outbox/QR-replacement addenda)
 - **Date:** 2026-12-29
 - **Deciders:** FactoryBoy founder/product owner (to confirm)
 - **Related:** [Architecture](../architecture.md), [MVP scope](../mvp-scope.md), [ADR 0001](0001-stack.md), [Glossary](../../README.md#glossary)
@@ -22,7 +22,7 @@ The first milestone is a runnable vertical slice: local Docker Compose for Postg
 | Ticket current status, `cycle_no`, cycle history, timestamps | **PostgreSQL via Rust API**; the C++ module validates transitions | Baserow shows read-only projections for engine-managed fields later; `Closed` is a derived reporting label only | Only the Rust API mutates ticket/cycle state. Direct Baserow status/cycle edits are disabled. |
 | Lifecycle commands, `event_id` dedupe, payload digest, ledger outcome | **PostgreSQL `event_ledger`** (append-only, written by the Rust API in the same transaction as the state change) | n8n is stateless and has no durable business state or ledger; Baserow is not the ledger | One row per `event_id`; replays return the recorded outcome; same ID with a different payload is a conflict with no mutation. |
 | Transition, role, and cycle rules | **C++ linked module** (pure functions; no I/O, IDs, or clock) | Rust passes status, event type, actor role, and cycle context; C++ returns allow/deny and cycle effect | Versioned C ABI; Rust owns HTTP, JSON, IDs, time, database access, and idempotency. |
-| Notification outbox (**later; out of the vertical slice**) | **PostgreSQL** in the same transaction as the ticket change (written by the Rust API) | n8n dispatches outbox rows; WhatsApp Cloud API sends outbound messages | At most one active row per event/purpose/recipient; a ticket transition never waits on WhatsApp. |
+| Notification outbox (**foundation implemented locally; dispatch To verify**) | **PostgreSQL** in the same transaction as the ticket change (written by the Rust API) | n8n dispatches outbox rows; WhatsApp Cloud API sends outbound messages | At most one active row per event/purpose/recipient; a ticket transition never waits on WhatsApp. |
 | PM register, report definitions, recipients, escalation thresholds, business hours | **Baserow** (unchanged) | Engine reads only what it needs later; not engine-managed in the slice | Operational configuration owned by Baserow until an explicit decision moves it. |
 | Orchestration workflow definitions | **n8n** | No durable business state | Workflows call the Rust API for lifecycle actions and dispatch outbox rows; retries are safe because of `event_id` deduplication. |
 | Ticket timeline read model | **MongoDB** (`ticket_events`), rebuildable projection | Fed from the PostgreSQL transactional outbox via idempotent upsert by `event_id` | Never consulted for transitions, authorization, or idempotency; can be dropped and rebuilt. |
@@ -45,7 +45,7 @@ The first milestone is a runnable vertical slice: local Docker Compose for Postg
 
 ### Database roles and boundaries
 
-- **PostgreSQL — canonical:** tenants, factories, assets/QR mapping, tickets, cycles, cycle history, timestamps, append-only `event_ledger`, transactional projection outbox, and later the notification outbox.
+- **PostgreSQL - canonical:** tenants, factories, assets/QR mapping, tickets, cycles, cycle history, timestamps, append-only `event_ledger`, transactional projection outbox, and the notification outbox foundation.
 - **Redis — bounded ephemeral:** rate-limit counters and event-result cache only. No distributed locks; the engine fails open on Redis unavailability.
 - **MongoDB — rebuildable read model:** `ticket_events` timeline projection only. No raw photos, free-text evidence, phone numbers, or secrets. Same retention as PostgreSQL tenant/ticket data; first component to defer if scope shrinks.
 - **Baserow — operational UI and non-engine config:** PM register, report definitions, recipients, escalation thresholds, business hours, and read-only projections of engine-managed fields later.
@@ -64,7 +64,7 @@ The vertical slice is a **local standalone synthetic-data prototype on localhost
 
 ### Implementation and verification status (2026-12-29)
 
-The local slice described above is implemented and verified locally against synthetic data; commands, outcomes, environment, and observed image digests are in the root README's [Local verification record](../../README.md#local-verification-record-2026-12-29). The implemented slice covers the C++ transition module, Rust workspace (`core`, `engine-ffi`, `infra`, `api`), PostgreSQL schema/ledger/projection outbox/auth tables, Redis fail-open rate limit and event cache, MongoDB timeline projection, Docker Compose, and end-to-end tests. It includes a **local prototype auth subset** (T3): opaque bearer tokens with SHA-256-only storage, platform-admin APIs for actors/tokens/memberships, optional local bootstrap secret, token-derived lifecycle actor identity, and per-factory role memberships. It has no **production** authentication/identity provider, UI, ODK/Baserow/n8n/WhatsApp integration, notification outbox, escalation, PM register, reporting, or AI.
+The local slice described above is implemented and verified locally against synthetic data; commands, outcomes, environment, and observed image digests are in the root README's [Local verification record](../../README.md#local-verification-record-2026-12-29). The implemented slice covers the C++ transition module, Rust workspace (`core`, `engine-ffi`, `infra`, `api`), PostgreSQL schema/ledger/projection outbox/notification outbox foundation/auth tables, Redis fail-open rate limit and event cache, MongoDB timeline projection, Docker Compose, and end-to-end tests. It includes a **local prototype auth subset** (T3): opaque bearer tokens with SHA-256-only storage, platform-admin APIs for actors/tokens/memberships, optional local bootstrap secret, token-derived lifecycle actor identity, and per-factory role memberships. It has no **production** authentication/identity provider, UI, ODK/Baserow/n8n/WhatsApp integration, notification dispatch (the outbox foundation stores rows but nothing sends them), escalation, PM register, reporting, or AI.
 
 This ADR remains **Proposed**: acceptance, production auth/identity/security, target-deployment re-verification (including re-running T11–T16 outside this local Windows/Docker setup), pilot integrations (T17), backups/restore, legal/DPDP review, and commercial validation are open.
 

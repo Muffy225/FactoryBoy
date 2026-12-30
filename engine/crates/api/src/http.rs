@@ -27,7 +27,8 @@ use uuid::Uuid;
 use crate::dto::{
     encode_cursor, resolve_lifecycle_role, AssetByQrParams, BootstrapBody, CreateActorBody,
     CreateAssetBody, CreateFactoryBody, CreateTenantBody, CreateTicketBody, ListAssetsParams,
-    ListFactoriesParams, ListTenantsParams, ListTicketsParams, MembershipBody, TransitionBody,
+    ListFactoriesParams, ListNotificationsParams, ListTenantsParams, ListTicketsParams,
+    MembershipBody, TransitionBody, UpdateAssetQrBody,
 };
 
 /// Shared application state: the infrastructure store and local bootstrap secret.
@@ -496,6 +497,42 @@ async fn get_asset_by_qr(
     Ok(Json(record))
 }
 
+/// Damaged-QR-label replacement: admin-only, keeps the QR one-to-one within
+/// the factory. Asset identity (`id`) is stable, so tickets are unaffected.
+async fn replace_asset_qr(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id, asset_id)): ApiPath<(Uuid, Uuid, Uuid)>,
+    ApiJson(body): ApiJson<UpdateAssetQrBody>,
+) -> Result<Json<AssetRecord>, HttpError> {
+    require_admin(&actor)?;
+    let qr_code = body.into_qr_code()?;
+    let record = state
+        .store
+        .update_asset_qr(tenant_id, factory_id, asset_id, &qr_code)
+        .await?;
+    Ok(Json(record))
+}
+
+async fn list_notifications(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiQuery(params): ApiQuery<ListNotificationsParams>,
+) -> Result<Json<Value>, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
+    let query = params.into_query(tenant_id, factory_id)?;
+    let page = state.store.list_notifications(query).await?;
+    let next_cursor = page.next_before.as_ref().map(encode_cursor);
+    Ok(Json(json!({
+        "notifications": page.notifications,
+        "next_cursor": next_cursor
+    })))
+}
+
 async fn create_ticket(
     State(state): State<AppState>,
     AuthActor(actor): AuthActor,
@@ -722,7 +759,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/assets/{asset_id}",
-            get(get_asset),
+            get(get_asset).patch(replace_asset_qr),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/notifications",
+            get(list_notifications),
         )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/tickets",
