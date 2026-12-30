@@ -32,7 +32,7 @@ use crate::dto::{
     CreateFactoryBody, CreateNotificationRecipientBody, CreatePmItemBody, CreateTenantBody,
     CreateTicketBody, DispatchOutcomeBody, ListAssetsParams, ListFactoriesParams,
     ListNotificationsParams, ListOwnerSummaryDeliveriesParams, ListPmItemsParams,
-    ListTenantsParams, ListTicketsParams, MembershipBody,
+    ListTenantsParams, ListTicketsParams, MembershipBody, OdkSubmissionIngestBody,
     ReportSummaryParams, ReplaceBusinessHoursBody, TransitionBody, UpdateAssetQrBody,
     UpsertEscalationSettingsBody, UpsertOwnerSummaryScheduleBody,
 };
@@ -879,6 +879,37 @@ async fn create_ticket(
     Ok(command_response_to_http(response))
 }
 
+/// Dedicated ODK submission ingestion boundary (n8n-forwarded). Raw evidence
+/// stays in ODK Central; only the minimal ticket references are accepted and
+/// the ticket event ID is derived from the submission ID for idempotent
+/// redelivery.
+async fn ingest_odk_submission(
+    State(state): State<AppState>,
+    AuthActor(actor): AuthActor,
+    ApiPath((tenant_id, factory_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(body): ApiJson<OdkSubmissionIngestBody>,
+) -> Result<Response, HttpError> {
+    if !factory_exists(&state.store.pg_pool(), tenant_id, factory_id).await? {
+        return Err(HttpError(ApiError::not_found("factory not found")));
+    }
+    let roles = actor_factory_roles(
+        &state.store.pg_pool(),
+        &actor.actor_id,
+        tenant_id,
+        factory_id,
+    )
+    .await?;
+    let role = resolve_lifecycle_role(
+        body.actor_id.clone(),
+        body.actor_role.clone(),
+        &actor.actor_id,
+        &roles,
+    )?;
+    let cmd = body.into_command(tenant_id, factory_id, actor.actor_id, role)?;
+    let response = state.store.create_ticket(cmd).await?;
+    Ok(command_response_to_http(response))
+}
+
 async fn transition_ticket(
     State(state): State<AppState>,
     AuthActor(actor): AuthActor,
@@ -1135,6 +1166,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/reports/summary/deliveries",
             get(list_owner_summary_deliveries),
+        )
+        .route(
+            "/v1/tenants/{tenant_id}/factories/{factory_id}/ingest/odk/submissions",
+            post(ingest_odk_submission),
         )
         .route(
             "/v1/tenants/{tenant_id}/factories/{factory_id}/tickets",

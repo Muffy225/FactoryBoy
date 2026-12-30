@@ -1322,3 +1322,93 @@ impl MembershipBody {
         Ok((parse_actor_id(&self.actor_id)?, parse_actor_role(&self.role)?))
     }
 }
+
+
+/// Maximum accepted ODK submission reference length. The derived event ID is
+/// `odk:{submission_id}`, so the submission ID is capped at 196 characters to
+/// stay within the 200-character event-ID bound.
+const MAX_ODK_SUBMISSION_ID_CHARS: usize = 196;
+
+fn parse_odk_submission_id(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    let valid_chars = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'));
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_ODK_SUBMISSION_ID_CHARS || !valid_chars
+    {
+        return Err(ApiError::invalid_request(
+            "submission_id must be 1..=196 characters of [A-Za-z0-9._:-]",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_form_version(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > MAX_NAME_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(ApiError::invalid_request(
+            "form_version must be 1..=200 characters without control characters",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// `POST .../ingest/odk/submissions` body.
+///
+/// Dedicated ingestion boundary for n8n-forwarded ODK Collect breakdown
+/// submissions. Raw evidence (answers, photos, device metadata) stays in ODK
+/// Central; this endpoint accepts only the minimal ticket-creation references
+/// and rejects every other field via `deny_unknown_fields`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OdkSubmissionIngestBody {
+    /// ODK submission instance ID, stored as the source submission reference.
+    pub submission_id: String,
+    /// ODK form version marker, stored as the source form version.
+    pub form_version: String,
+    /// Asset UUID resolved from the scanned QR code via the directory API.
+    pub asset_id: String,
+    /// RFC 3339 event time with timezone.
+    pub occurred_at: String,
+    /// Optional actor ID assertion; must match the authenticated token actor.
+    #[serde(default)]
+    pub actor_id: Option<String>,
+    /// Optional role selector; must be a role the actor holds in the factory.
+    #[serde(default)]
+    pub actor_role: Option<String>,
+}
+
+impl OdkSubmissionIngestBody {
+    /// Validates and builds the ticket-creation command. The event ID is
+    /// derived deterministically from the submission ID
+    /// (`odk:{submission_id}`) so a redelivered submission replays
+    /// idempotently, and the submission ID and form version are recorded as
+    /// source references.
+    pub fn into_command(
+        self,
+        tenant_id: Uuid,
+        factory_id: Uuid,
+        actor_id: String,
+        actor_role: ActorRole,
+    ) -> Result<CreateTicketCommand, ApiError> {
+        let submission_id = parse_odk_submission_id(&self.submission_id)?;
+        let form_version = parse_form_version(&self.form_version)?;
+        let asset_id = Uuid::parse_str(&self.asset_id)
+            .map_err(|_| ApiError::invalid_request("asset_id must be a UUID"))?;
+        let occurred_at = parse_occurred_at(&self.occurred_at)?;
+        Ok(CreateTicketCommand {
+            tenant_id,
+            factory_id,
+            asset_id,
+            event_id: format!("odk:{submission_id}"),
+            actor_id,
+            actor_role,
+            occurred_at,
+            source_submission_id: Some(submission_id),
+            source_form_version: Some(form_version),
+        })
+    }
+}

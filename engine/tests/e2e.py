@@ -7039,6 +7039,430 @@ def run_suite() -> None:
         "T21 disabled schedule generates no delivery",
     )
 
+
+    # ------------------------------------------------------------------ 22
+    section("22. ODK submission ingestion endpoint")
+
+    admin_token = bootstrap_admin()
+    resp = http(
+        "POST",
+        "/v1/tenants",
+        tenant_payload(f"Tenant T22 {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T22 tenant created")
+    tenant_t22 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t22}/factories",
+        factory_payload(f"Factory T22 A {rid}", timezone="UTC"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T22 factory A created")
+    factory_t22 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t22}/factories",
+        factory_payload(f"Factory T22 B {rid}", timezone="UTC"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T22 factory B created")
+    factory_t22_b = resp.json["id"]
+    base22a = f"/v1/tenants/{tenant_t22}/factories/{factory_t22}"
+    base22b = f"/v1/tenants/{tenant_t22}/factories/{factory_t22_b}"
+    ingest_path = f"{base22a}/ingest/odk/submissions"
+    ingest_path_b = f"{base22b}/ingest/odk/submissions"
+
+    resp = http(
+        "POST",
+        f"{base22a}/assets",
+        asset_payload(f"Asset T22 A1 {rid}", f"qr-t22-a1-{rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T22 asset A1 created")
+    asset_t22 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"{base22a}/assets",
+        asset_payload(f"Asset T22 A2 {rid}", f"qr-t22-a2-{rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T22 asset A2 created")
+    asset_t22_a2 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"{base22b}/assets",
+        asset_payload(f"Asset T22 B1 {rid}", f"qr-t22-b1-{rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T22 asset B1 created")
+    asset_t22_b = resp.json["id"]
+
+    op_t22 = f"{prefix}-t22-op"
+    op_token_22 = ensure_actor_token(op_t22)
+    ensure_membership(tenant_t22, factory_t22, op_t22, "operator_reporter")
+    sup_t22 = f"{prefix}-t22-sup"
+    sup_token_22 = ensure_actor_token(sup_t22)
+    ensure_membership(tenant_t22, factory_t22, sup_t22, "supervisor_technician")
+    out_t22 = f"{prefix}-t22-out"
+    out_token_22 = ensure_actor_token(out_t22)
+    multi_t22 = f"{prefix}-t22-multi"
+    multi_token_22 = ensure_actor_token(multi_t22)
+    ensure_membership(tenant_t22, factory_t22, multi_t22, "operator_reporter")
+    ensure_membership(tenant_t22, factory_t22, multi_t22, "supervisor_technician")
+    opb_t22 = f"{prefix}-t22-opb"
+    opb_token_22 = ensure_actor_token(opb_t22)
+    ensure_membership(tenant_t22, factory_t22_b, opb_t22, "operator_reporter")
+
+    now22 = datetime.now(timezone.utc).replace(microsecond=0)
+    occurred22 = utc_stamp(now22 - timedelta(minutes=2))
+
+    def odk_payload(submission_id, **overrides):
+        payload = {
+            "submission_id": submission_id,
+            "form_version": "breakdown-v1",
+            "asset_id": asset_t22,
+            "occurred_at": occurred22,
+        }
+        payload.update(overrides)
+        return payload
+
+    # --- Authentication, scope, and role boundaries ---
+    resp = http(
+        "POST", ingest_path, odk_payload(f"{rid}-t22-noauth"), token=NO_AUTH
+    )
+    assert_error(resp, 401, "unauthenticated", "T22 ingest unauthenticated")
+
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t22}/factories/{uuid.uuid4()}/ingest/odk/submissions",
+        odk_payload(f"{rid}-t22-nofactory"),
+        token=out_token_22,
+    )
+    assert_error(resp, 404, "not_found", "T22 ingest unknown factory before role check")
+
+    resp = http(
+        "POST", ingest_path, odk_payload(f"{rid}-t22-out"), token=out_token_22
+    )
+    assert_error(resp, 403, "forbidden", "T22 ingest non-member denied")
+
+    resp = http(
+        "POST", ingest_path, odk_payload(f"{rid}-t22-sup"), token=sup_token_22
+    )
+    assert_error(
+        resp, 403, "role_not_allowed", "T22 ingest supervisor role cannot create"
+    )
+
+    resp = http(
+        "POST",
+        ingest_path,
+        odk_payload(f"{rid}-t22-multi-norole"),
+        token=multi_token_22,
+    )
+    assert_error(
+        resp,
+        400,
+        "invalid_request",
+        "T22 ingest multi-role actor requires actor_role",
+    )
+    resp = http(
+        "POST",
+        ingest_path,
+        odk_payload(
+            f"{rid}-t22-multi-sup", actor_role="supervisor_technician"
+        ),
+        token=multi_token_22,
+    )
+    assert_error(
+        resp,
+        403,
+        "role_not_allowed",
+        "T22 ingest explicit non-operator role rejected",
+    )
+    resp = http(
+        "POST",
+        ingest_path,
+        odk_payload(f"{rid}-t22-actor-mismatch", actor_id=sup_t22),
+        token=op_token_22,
+    )
+    assert_error(
+        resp, 403, "forbidden", "T22 ingest actor_id mismatch denied"
+    )
+    resp = http(
+        "POST",
+        ingest_path,
+        odk_payload(f"{rid}-t22-role-not-held", actor_role="owner_manager"),
+        token=op_token_22,
+    )
+    assert_error(
+        resp, 403, "forbidden", "T22 ingest unheld actor_role denied"
+    )
+
+    # None of the rejected requests may create tickets or ledger rows.
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM tickets WHERE factory_id = '{factory_t22}'"),
+        "0",
+        "T22 rejected ingest created no tickets",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM event_ledger "
+            f"WHERE factory_id = '{factory_t22}' AND event_id LIKE 'odk:%'"
+        ),
+        "0",
+        "T22 rejected ingest created no ledger rows",
+    )
+
+    # --- Strict body validation, including raw-evidence field rejection ---
+    bad_payloads = [
+        ("unknown photo field", {**odk_payload(f"{rid}-t22-photo"), "photo_url": "https://example.invalid/p.jpg"}),
+        ("unknown raw answers", {**odk_payload(f"{rid}-t22-answers"), "answers": {"q1": "still down"}}),
+        ("unknown device metadata", {**odk_payload(f"{rid}-t22-device"), "device_id": "collect-1"}),
+        ("unknown photo base64", {**odk_payload(f"{rid}-t22-b64"), "photo_base64": "AAAA"}),
+        ("missing submission_id", {"form_version": "breakdown-v1", "asset_id": asset_t22, "occurred_at": occurred22}),
+        ("empty submission_id", odk_payload("   ")),
+        ("submission_id slash", odk_payload(f"{rid}/t22-bad")),
+        ("submission_id inner space", odk_payload(f"{rid} t22 bad")),
+        ("submission_id too long", odk_payload("a" * 197)),
+        ("empty form_version", odk_payload(f"{rid}-t22-fv1", form_version="   ")),
+        ("form_version too long", odk_payload(f"{rid}-t22-fv2", form_version="v" * 201)),
+        ("form_version control char", odk_payload(f"{rid}-t22-fv3", form_version="v1\u0001")),
+        ("bad asset uuid", odk_payload(f"{rid}-t22-badasset", asset_id="not-a-uuid")),
+        ("missing occurred_at", {"submission_id": f"{rid}-t22-nooccur", "form_version": "breakdown-v1", "asset_id": asset_t22}),
+        ("bad occurred_at", odk_payload(f"{rid}-t22-badtime", occurred_at="2026-12-30 10:00:00")),
+        (
+            "future occurred_at",
+            odk_payload(
+                f"{rid}-t22-future",
+                occurred_at=utc_stamp(now22 + timedelta(days=1)),
+            ),
+        ),
+    ]
+    for label, payload in bad_payloads:
+        resp = http("POST", ingest_path, payload, token=op_token_22)
+        assert_error(resp, 400, "invalid_request", f"T22 ingest {label}")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM tickets WHERE factory_id = '{factory_t22}'"),
+        "0",
+        "T22 validation failures created no tickets",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT count(*) FROM event_ledger "
+            f"WHERE factory_id = '{factory_t22}' AND event_id LIKE 'odk:%'"
+        ),
+        "0",
+        "T22 validation failures created no ledger rows",
+    )
+
+    # --- Successful ingest: event id derived, source refs stored ---
+    sub1 = f"uuid:{rid}-t22-sub-1"
+    event1 = f"odk:{sub1}"
+    payload1 = odk_payload(sub1)
+    resp = http("POST", ingest_path, payload1, token=op_token_22)
+    body1 = assert_applied(resp, 201, event1, False, "T22 valid ingest")
+    ticket1 = body1["ticket"]["id"]
+    uuid.UUID(ticket1)
+    CHECKS.eq(body1["ticket"]["asset_id"], asset_t22, "T22 ingest ticket asset")
+    CHECKS.eq(body1["ticket"]["status"], "New", "T22 ingest ticket status New")
+    CHECKS.eq(body1["ticket"]["cycle_no"], 1, "T22 ingest ticket cycle 1")
+    CHECKS.eq(body1["ticket"]["tenant_id"], tenant_t22, "T22 ingest ticket tenant")
+    CHECKS.eq(body1["ticket"]["factory_id"], factory_t22, "T22 ingest ticket factory")
+    CHECKS.eq(body1["ticket"]["created_at"], occurred22, "T22 ingest ticket created_at equals occurred_at")
+    CHECKS.eq(
+        psql(
+            "SELECT event_id || '|' || event_type || '|' || actor_id || '|' || actor_role "
+            "|| '|' || source_submission_id || '|' || source_form_version || '|' || outcome "
+            f"FROM event_ledger WHERE event_id = '{event1}'"
+        ),
+        f"{event1}|ticket.created|{op_t22}|operator_reporter|{sub1}|breakdown-v1|applied",
+        "T22 ingest ledger row carries derived event id and source refs",
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT (payload->>'source_submission_id') || '|' || (payload->>'source_form_version') "
+            f"FROM projection_outbox WHERE event_id = '{event1}'"
+        ),
+        f"{sub1}|breakdown-v1",
+        "T22 ingest projection outbox carries source refs",
+    )
+
+    # --- Idempotent replay and conflicting payloads ---
+    resp = http("POST", ingest_path, payload1, token=op_token_22)
+    replay1 = assert_applied(resp, 200, event1, True, "T22 ingest replay")
+    CHECKS.eq(replay1["ticket"], body1["ticket"], "T22 ingest replay snapshot identical")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = '{event1}'"),
+        "1",
+        "T22 replay adds no ledger row",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM tickets WHERE asset_id = '{asset_t22}'"),
+        "1",
+        "T22 replay adds no ticket row",
+    )
+    for label, overrides in [
+        ("different occurred_at", {"occurred_at": utc_stamp(now22 - timedelta(minutes=3))}),
+        ("different form_version", {"form_version": "breakdown-v2"}),
+        ("different asset", {"asset_id": asset_t22_a2}),
+        ("different actor", {"actor_id": multi_t22, "actor_role": "operator_reporter"}),
+    ]:
+        token = multi_token_22 if label == "different actor" else op_token_22
+        resp = http(
+            "POST", ingest_path, {**payload1, **overrides}, token=token
+        )
+        assert_error(
+            resp, 409, "event_id_conflict", f"T22 replay conflict with {label}"
+        )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM tickets WHERE asset_id = '{asset_t22_a2}'"),
+        "0",
+        "T22 conflicting replay created no second ticket",
+    )
+
+    # --- Explicit matching actor assertion and boundary lengths ---
+    sub2 = ("o" + rid + "x" * 196)[:196]
+    event2 = f"odk:{sub2}"
+    payload2 = odk_payload(
+        sub2,
+        asset_id=asset_t22_a2,
+        form_version="  breakdown-v2  ",
+        actor_id=op_t22,
+        actor_role="operator_reporter",
+    )
+    resp = http("POST", ingest_path, payload2, token=op_token_22)
+    body2 = assert_applied(resp, 201, event2, False, "T22 ingest boundary submission id")
+    CHECKS.eq(len(sub2), 196, "T22 boundary submission id length")
+    CHECKS.eq(len(event2), 200, "T22 boundary derived event id length")
+    CHECKS.eq(body2["ticket"]["asset_id"], asset_t22_a2, "T22 boundary ingest asset")
+    CHECKS.eq(
+        psql(
+            "SELECT source_form_version FROM event_ledger "
+            f"WHERE event_id = '{event2}'"
+        ),
+        "breakdown-v2",
+        "T22 form_version is trimmed before storing",
+    )
+
+    sub_multi = f"{rid}-t22-multi-ok"
+    resp = http(
+        "POST",
+        ingest_path,
+        odk_payload(sub_multi, actor_role="operator_reporter"),
+        token=multi_token_22,
+    )
+    body_multi = assert_applied(
+        resp, 201, f"odk:{sub_multi}", False, "T22 multi-role actor with explicit operator role"
+    )
+    CHECKS.eq(body_multi["ticket"]["status"], "New", "T22 multi-role ingest ticket status")
+
+    # --- Source-submission uniqueness shared with the generic ticket endpoint ---
+    src_a = f"src-{rid}-t22-a"
+    resp = http(
+        "POST",
+        f"{base22a}/tickets",
+        ticket_payload(
+            f"{prefix}-t22-src-ticket",
+            asset_t22,
+            "operator_reporter",
+            ts(0),
+            op_t22,
+            source_submission_id=src_a,
+            source_form_version="form-v1",
+        ),
+        token=op_token_22,
+    )
+    assert_applied(
+        resp, 201, f"{prefix}-t22-src-ticket", False, "T22 generic ticket with source ref"
+    )
+    resp = http(
+        "POST",
+        ingest_path,
+        odk_payload(src_a, occurred_at=utc_stamp(now22 - timedelta(minutes=1))),
+        token=op_token_22,
+    )
+    dup_body = assert_error(
+        resp,
+        409,
+        "source_submission_conflict",
+        "T22 ingest rejects source submission already used by a ticket",
+    )
+    CHECKS.eq(
+        dup_body["error"]["details"].get("source_submission_id"),
+        src_a,
+        "T22 source conflict detail names the submission",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM event_ledger WHERE event_id = 'odk:{src_a}'"),
+        "0",
+        "T22 source conflict writes no ledger row for the derived event id",
+    )
+
+    sub4 = f"uuid:{rid}-t22-sub-4"
+    resp = http("POST", ingest_path, odk_payload(sub4), token=op_token_22)
+    assert_applied(resp, 201, f"odk:{sub4}", False, "T22 ingest sub4")
+    resp = http(
+        "POST",
+        f"{base22a}/tickets",
+        ticket_payload(
+            f"{prefix}-t22-src-reuse",
+            asset_t22_a2,
+            "operator_reporter",
+            ts(1),
+            op_t22,
+            source_submission_id=sub4,
+            source_form_version="form-v1",
+        ),
+        token=op_token_22,
+    )
+    assert_error(
+        resp,
+        409,
+        "source_submission_conflict",
+        "T22 generic ticket rejects source submission already ingested",
+    )
+
+    # --- Cross-factory behaviour ---
+    resp = http(
+        "POST",
+        ingest_path_b,
+        odk_payload(f"{rid}-t22-b-a1", asset_id=asset_t22),
+        token=opb_token_22,
+    )
+    assert_error(
+        resp, 404, "not_found", "T22 ingest asset from another factory is not found"
+    )
+    sub5 = f"uuid:{rid}-t22-sub-5"
+    resp = http(
+        "POST",
+        ingest_path_b,
+        odk_payload(sub5, asset_id=asset_t22_b),
+        token=opb_token_22,
+    )
+    body5 = assert_applied(
+        resp, 201, f"odk:{sub5}", False, "T22 ingest in factory B"
+    )
+    CHECKS.eq(body5["ticket"]["factory_id"], factory_t22_b, "T22 factory B ingest ticket factory")
+    CHECKS.eq(body5["ticket"]["asset_id"], asset_t22_b, "T22 factory B ingest ticket asset")
+    resp = http(
+        "POST",
+        ingest_path_b,
+        odk_payload(sub1, asset_id=asset_t22_b),
+        token=opb_token_22,
+    )
+    assert_error(
+        resp,
+        409,
+        "event_id_conflict",
+        "T22 same submission id in another factory conflicts on derived event id",
+    )
+
+    # Reading the created ticket through the normal ticket API still works.
+    resp = http("GET", f"{base22a}/tickets/{ticket1}", token=op_token_22)
+    CHECKS.eq(resp.status, 200, "T22 ingested ticket readable via ticket API")
+    CHECKS.eq(resp.json["id"], ticket1, "T22 read ticket id matches")
+    CHECKS.eq(resp.json["status"], "New", "T22 read ticket remains New")
+
 def main() -> int:
     try:
         run_suite()
