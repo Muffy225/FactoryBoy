@@ -118,7 +118,7 @@ Roles are **proposed** and unverified. The local prototype provides bearer-token
 | ODK framework | **Partial** | Small-Medium | Form design, XLSForms/XForms, synthetic media, offline validation, local Central upload/publish/submission exercise, forwarding workflow done; ODK Collect device UAT, deployed Central, correction ingestion **To verify** |
 | n8n framework | **Partial** | Medium | ODK-to-engine forwarding workflow built and locally tested; notification dispatcher/WhatsApp not built; outbound owner-summary delivery not built |
 | Lifecycle action UI | **Partial** | Small-Medium | Minimal `/action` page and contract tests done; browser/device UAT, deployed TLS, and Baserow UI pending |
-| Baserow operational UI/config/projections | **Pending** | Large | Not built; engine-owned pilot configuration is the interim path (ADRs 0003/0004) |
+| Baserow operational UI/config/projections | **Pending** (local API probe only) | Large | Baserow 3.0.3 API probed locally 2026-12-31 ([integrations/baserow/README.md](integrations/baserow/README.md)); schema/config, views, projection sync, and direct-edit freeze not built; engine-owned pilot configuration is the interim path (ADRs 0003/0004) |
 | Production deployment, secrets, backup/restore | **Partial** | Medium | Local Compose stack and local backup/restore drill exist; target deployment, TLS, secret manager, encryption/schedule **To verify** |
 | AI triage | **Pending** (deferred, default off) | Large | Not part of the pilot build; any future output may only advise |
 
@@ -129,6 +129,7 @@ Roles are **proposed** and unverified. The local prototype provides bearer-token
 | `engine/` | Rust API/domain/infra crates, C++ transition module, migrations, Dockerfile, and end-to-end suite |
 | `integrations/odk/` | ODK XLSForms, generated XForms, synthetic media, and usage notes |
 | `integrations/n8n/` | n8n workflow exports and README |
+| `integrations/baserow/` | Baserow API probe notes, proposed schema/projection plan, and To-verify register |
 | `docs/` | Architecture, pilot scope, ADRs, ODK form design, runbook, and documentation index |
 | `tools/` | Repository checker, local backup/restore drill, and ODK form builder |
 | `templates/` | Blank pilot onboarding template |
@@ -143,6 +144,7 @@ Roles are **proposed** and unverified. The local prototype provides bearer-token
 - [docs/odk-form-design.md](docs/odk-form-design.md) - ODK breakdown and linked correction form design, media contracts, ingestion boundary, UAT matrix, To-verify register.
 - [integrations/odk/README.md](integrations/odk/README.md) - form artifacts, build/validation, and local Central test notes.
 - [integrations/n8n/README.md](integrations/n8n/README.md) - n8n forwarding workflow, configuration, credentials, local test record, failure triage.
+- [integrations/baserow/README.md](integrations/baserow/README.md) - Baserow local API probe, proposed schema/projections, To-verify register.
 - [docs/runbook.md](docs/runbook.md) - draft operating procedures.
 - [docs/decisions/0001-stack.md](docs/decisions/0001-stack.md) - proposed stack (partially superseded by ADR 0002).
 - [docs/decisions/0002-engine-service.md](docs/decisions/0002-engine-service.md) - proposed Rust API + C++ engine and ownership rules.
@@ -168,6 +170,7 @@ Roles are **proposed** and unverified. The local prototype provides bearer-token
 | Local self-hosted ODK Central exercise | Forms uploaded/published with media; synthetic breakdown + correction submissions; OData and forwarding/replay verified (2026-12-31) |
 | n8n ODK forwarding workflow | Mock Central + live engine; local Central + n8n 3.7.7 + live engine; reporter attribution mapping (2026-12-31) |
 | Production gating, action page, reporter attribution | e2e sections 23-24; local n8n reporter mapping (2026-12-31) |
+| Baserow 3.0.3 local API probe | Account/workspace/database/table/field/row create-list-filter-update; database token permissions and read-only enforcement; token check (2026-12-31; synthetic temp instance; schema/projections not built) |
 
 ## Documentation conventions
 
