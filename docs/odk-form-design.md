@@ -113,7 +113,7 @@ Rules for media:
 
 ## ODK submission to engine ingestion boundary
 
-The engine endpoint `POST /v1/tenants/{tenant_id}/factories/{factory_id}/ingest/odk/submissions` is implemented and **Verified locally** for synthetic data (2026-12-30; see the [ODK submission ingestion addendum](../README.md#odk-submission-ingestion-addendum-2026-12-30)). Its body is strict JSON: unknown or raw-evidence fields are rejected with `400 invalid_request`. The n8n forwarding workflow is built and locally tested against a mock Central OData endpoint, a local self-hosted ODK Central instance, and the live local engine (2026-12-31; see [integrations/n8n/README.md](../integrations/n8n/README.md)); deployed ODK Central, device testing, and deployed n8n remain **To verify**.
+The engine endpoint `POST /v1/tenants/{tenant_id}/factories/{factory_id}/ingest/odk/submissions` is implemented and **Verified locally** for synthetic data (2026-12-30; see the [Local verification record](../README.md#local-verification-record-2026-12-29) and [docs/architecture.md](architecture.md)). Its body is strict JSON: unknown or raw-evidence fields are rejected with `400 invalid_request`. The n8n forwarding workflow is built and locally tested against a mock Central OData endpoint, a local self-hosted ODK Central instance, and the live local engine (2026-12-31; see [integrations/n8n/README.md](../integrations/n8n/README.md)); deployed ODK Central, device testing, and deployed n8n remain **To verify**.
 
 | Ingestion field | Source from ODK submission | Engine rules / notes |
 | --- | --- | --- |
