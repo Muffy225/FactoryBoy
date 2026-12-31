@@ -2,7 +2,7 @@
 
 - **Status:** Proposed (2026-12-29; local slice implemented and verified locally, with 2026-12-30 ticketing read/integrity, directory read/QR, notification outbox/QR-replacement, owner-summary metrics, notification/escalation configuration, dispatch claim/outcome, and escalation scheduler addenda). Notification recipients, escalation threshold, business hours, and holidays moved to engine ownership for the pilot by [ADR 0003](0003-pilot-decisions.md) (2026-12-30); read the Baserow ownership row below as amended for the pilot.
 - **Date:** 2026-12-29
-- **Deciders:** FactoryBoy founder/product owner (to confirm)
+- **Deciders:** FactoryBoy product owner (to confirm)
 - **Related:** [Architecture](../architecture.md), [MVP scope](../mvp-scope.md), [ADR 0001](0001-stack.md), [Glossary](../../README.md#glossary)
 
 ## Context
@@ -66,7 +66,7 @@ The vertical slice is a **local standalone synthetic-data prototype on localhost
 
 The local slice described above is implemented and verified locally against synthetic data; a verification summary is in the root README's [Local verification record](../../README.md#local-verification-record-2026-12-29); detailed commands, environment, and observed image digests are kept outside the public repository. The implemented slice covers the C++ transition module, Rust workspace (`core`, `engine-ffi`, `infra`, `api`), PostgreSQL schema/ledger/projection outbox/notification outbox foundation/auth tables, Redis fail-open rate limit and event cache, MongoDB timeline projection, Docker Compose, and end-to-end tests. It includes a **local prototype auth subset** (T3): opaque bearer tokens with SHA-256-only storage, platform-admin APIs for actors/tokens/memberships, optional local bootstrap secret, token-derived lifecycle actor identity, and per-factory role memberships. It has no **production** authentication/identity provider, UI, ODK/Baserow/n8n/WhatsApp integration, n8n/WhatsApp notification dispatch execution (the engine stores and leases outbox rows and schedules escalations, but nothing sends messages), PM register, reporting, or AI.
 
-This ADR remains **Proposed**: acceptance, production auth/identity/security, target-deployment re-verification (including re-running T11–T16 outside this local Windows/Docker setup), pilot integrations (T17), backups/restore, legal/DPDP review, and commercial validation are open.
+This ADR remains **Proposed**: acceptance, production auth/identity/security, target-deployment re-verification (including re-running T11–T16 outside this local Windows/Docker setup), pilot integrations (T17), backups/restore, legal/DPDP review, and pilot validation are open.
 
 ## Consequences
 

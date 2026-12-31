@@ -1,7 +1,6 @@
-# MVP Scope — 14-Day Paid Pilot
+# MVP Scope — 14-Day Pilot
 
-- **Status:** Proposed pilot scope. The pilot workflow, integrations, and commercial parts are not implemented or pilot-tested; only the local synthetic-data engine vertical slice is implemented and verified locally (see the [Local verification record](../README.md#local-verification-record-2026-12-29)).
-- **Commercial context:** Target ₹30,000 contracted MRR within 14 days; pricing and demand are unvalidated hypotheses. See [pilot-offer.md](pilot-offer.md).
+- **Status:** Proposed pilot scope. The pilot workflow and integrations are not implemented or pilot-tested; only the local synthetic-data engine vertical slice is implemented and verified locally (see the [Local verification record](../README.md#local-verification-record-2026-12-29)).
 - **Stack context:** [ADR 0001](decisions/0001-stack.md), [ADR 0002](decisions/0002-engine-service.md), and [architecture.md](architecture.md). Terms follow the [glossary](../README.md#glossary).
 
 ## Problem and personas
@@ -19,7 +18,7 @@ The workflow roles are **proposed**. Role-to-person mapping, separation of dutie
 
 ## End-to-end pilot journey
 
-1. **Qualify and commit:** sponsor/champion identified, pilot scope agreed, onboarding checklist started, commercial terms signed, and first-month payment collected where applicable.
+1. **Qualify and commit:** sponsor/champion identified, pilot scope agreed, and onboarding checklist started.
 2. **Configure:** capture factory profile (timezone, language, shifts/business hours, holidays, categories, criticality, currency INR, escalation contact, notification recipients), 10–25 critical assets, users, and PM checklist.
 3. **Label assets:** print QR labels for the agreed assets and courier them to the factory; place and test-scan them.
 4. **Capture a breakdown offline:** an operator scans the asset QR label in ODK Collect, completes one breakdown form (asset confirmation, description/category, photo), and submits. Offline submissions sync when connectivity returns.
@@ -27,7 +26,7 @@ The workflow roles are **proposed**. Role-to-person mapping, separation of dutie
 6. **Acknowledge and resolve:** the supervisor acknowledges (`Acknowledged`) and later resolves (`Resolved`), each as a uniquely identified event.
 7. **Verify or challenge:** the operator/reporter verifies (`Verified`) or reports `Still Down`; the owner/manager may verify or reopen. Still Down, failed verification, or recurrence produces `Reopened` and starts a new cycle requiring fresh acknowledgement.
 8. **Run PM basics:** the factory records PM checklist items with due dates, completion, and overdue visibility.
-9. **Escalate and report:** one escalation rule runs for unacknowledged cycles; the owner receives a short summary covering open tickets, ageing, repeat breakdowns, and PM overdue. At Day 14, review gates, collect cash, and decide conversion or exit.
+9. **Escalate and report:** one escalation rule runs for unacknowledged cycles; the owner receives a short summary covering open tickets, ageing, repeat breakdowns, and PM overdue. At Day 14, review gates and agree follow-up or exit.
 
 ## Pilot cut: Must / Should / Won’t
 
@@ -159,17 +158,9 @@ These are required UAT scenarios; they are not results. Passing requires evidenc
 - Acknowledgement and resolution time baselines/targets are agreed per factory; report actuals, not targets as results.
 - Short owner summary is delivered at the agreed cadence and reviewed at Day 14.
 
-**Commercial gates (unvalidated hypothesis):**
-
-- ₹30,000 contracted MRR within 14 days, with first-month cash collected by Day 14; 3 × ₹10,000/month is the base hypothesis, 6 × ₹5,000/month is allowed.
-- MRR, cash collected, and go-lives are reported separately. LOIs, free pilots, setup fees, and pipeline do not count as MRR.
-- Early paid-commitment gate and feature freeze: see [pilot-offer.md](pilot-offer.md#14-day-plan-and-commercial-gate). If the gate is missed, effort shifts to sales qualification, not extra features.
-
 ## Assumptions and open questions
 
-- **Pricing and conversion are hypotheses.** ₹10,000/month and the 14-day target are not validated.
-- **Budget ambiguity:** assume “under ₹10,000” is a one-time launch cash cap excluding founder time; confirm whether monthly, what it covers, and who approves spend.
-- **External integration facts** in ADR 0001 are prior research as of 2026-12-29; auth/API limits, QR prefill in the target Collect version, Baserow projection/API behaviour, n8n semantics, WhatsApp template approval/India rates, and Ollama performance are [To verify](architecture.md#integration-verification-register). Engine validation items T11–T16, T18–T23, and the T3 local prototype subset (including the 2026-12-31 production-mode gating, `/action` page contract, and reporter attribution per [ADR 0005](decisions/0005-lifecycle-action-and-reporter-attribution.md), Proposed) are **Verified locally** only (synthetic-data prototype; see the [Local verification record](../README.md#local-verification-record-2026-12-29)); T3 production identity/auth/TLS, browser/device UAT, T17, and all pilot integrations remain To verify.
+- **External integration facts** in ADR 0001 are prior research as of 2026-12-29; auth/API limits, QR prefill in the target Collect version, Baserow projection/API behaviour, n8n semantics, WhatsApp template approval/provider behaviour, and Ollama performance are [To verify](architecture.md#integration-verification-register). Engine validation items T11–T16, T18–T23, and the T3 local prototype subset (including the 2026-12-31 production-mode gating, `/action` page contract, and reporter attribution per [ADR 0005](decisions/0005-lifecycle-action-and-reporter-attribution.md), Proposed) are **Verified locally** only (synthetic-data prototype; see the [Local verification record](../README.md#local-verification-record-2026-12-29)); T3 production identity/auth/TLS, browser/device UAT, T17, and all pilot integrations remain To verify.
 - **Roles and staffing:** who verifies when the reporter is unavailable; whether self-verification is allowed; whether supervisor and technician are separate people.
 - **Devices/connectivity:** who owns the devices used for ODK Collect, whether offline sync works at the plant, and who is trained to sync.
 - **QR labels:** label material/placement, asset naming, printing/courier lead time, and replacement process.
@@ -177,4 +168,3 @@ These are required UAT scenarios; they are not results. Passing requires evidenc
 - **Language:** one configured language per factory in the pilot; local-language usability and later Asia expansion need validation.
 - **Legal/privacy:** DPDP Rules 2025 consent, retention, access control, and data-processing terms need review before real customer data; these docs are not legal advice.
 - **Manual fallback and bases:** how a ticket or evidence is entered after a manual report, and whether a paper/WhatsApp log is accepted as raw evidence, are finalized during setup.
-- **Commercial terms:** pilot agreement, DPA, refund/exit, and conversion terms need counsel review before collecting payment.

@@ -2,7 +2,7 @@
 
 - **Status:** Accepted for pilot (2026-12-30; owner decisions recorded the same day)
 - **Date:** 2026-12-30
-- **Deciders:** FactoryBoy founder/product owner
+- **Deciders:** FactoryBoy product owner
 - **Related:** [ADR 0002](0002-engine-service.md), [Architecture](../architecture.md), [MVP scope](../mvp-scope.md), [Glossary](../../README.md#glossary)
 
 ## Context

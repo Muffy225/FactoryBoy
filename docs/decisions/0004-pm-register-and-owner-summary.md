@@ -2,7 +2,7 @@
 
 - **Status:** Accepted for the pilot local build (2026-12-30, under the owner's build-task instruction to complete the B-track backend subtasks); production cutover ownership and outbound delivery remain To verify
 - **Date:** 2026-12-30
-- **Deciders:** FactoryBoy founder/product owner (task instruction); recorded by the build
+- **Deciders:** FactoryBoy product owner (task instruction); recorded by the build
 - **Related:** [ADR 0002](0002-engine-service.md), [ADR 0003](0003-pilot-decisions.md), [Architecture](../architecture.md), [MVP scope](../mvp-scope.md), [Glossary](../../README.md#glossary)
 
 ## Context

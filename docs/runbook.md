@@ -10,7 +10,7 @@ Use this runbook with [architecture.md](architecture.md), [mvp-scope.md](mvp-sco
 | --- | --- | --- | --- |
 | Incident commander / platform owner | `[FILL]` | `[FILL]` | Owns containment and communications. |
 | Factory sponsor / escalation contact | `[FILL]` | `[FILL]` | Kept in factory config in Baserow; not in this repo. |
-| Founder / product owner | `[FILL]` | `[FILL]` | Commercial and scope decisions. |
+| Product owner | `[FILL]` | `[FILL]` | Product and scope decisions. |
 | Privacy / legal contact | `[FILL]` | `[FILL]` | DPA, consent, breach assessment. |
 | Hosting/VPS support | `[FILL]` | `[FILL]` | Provider ticket contact and account owner. |
 | WhatsApp/provider support | `[FILL]` | `[FILL]` | Template, opt-in, and delivery issues. |
@@ -107,4 +107,4 @@ Examples: suspected data exposure or cross-tenant visibility, lost/duplicate tic
 
 ## End-of-pilot exit
 
-At Day-14 exit or non-conversion: freeze configuration changes, export customer data, return it per agreement, revoke user and integration credentials, and delete customer data (including backups where feasible) within the agreed retention period. Confirm deletion/return in writing to the sponsor and record completion in the private ops log. Retention durations and deletion evidence are **To verify** with counsel/customer before go-live.
+At Day-14 exit or end-of-pilot: freeze configuration changes, export customer data, return it per agreement, revoke user and integration credentials, and delete customer data (including backups where feasible) within the agreed retention period. Confirm deletion/return in writing to the sponsor and record completion in the private ops log. Retention durations and deletion evidence are **To verify** with counsel/customer before go-live.

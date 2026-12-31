@@ -2,7 +2,7 @@
 
 - **Status:** Proposed (2026-12-31; implemented and verified locally for the synthetic-data prototype; owner acceptance pending)
 - **Date:** 2026-12-31
-- **Deciders:** FactoryBoy founder/product owner (to confirm)
+- **Deciders:** FactoryBoy product owner (to confirm)
 - **Related:** [ADR 0002](0002-engine-service.md), [ADR 0003](0003-pilot-decisions.md), [Architecture](../architecture.md), [MVP scope](../mvp-scope.md), [ODK form design](../odk-form-design.md)
 
 ## Context

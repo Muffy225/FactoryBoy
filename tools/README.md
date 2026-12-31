@@ -15,7 +15,7 @@ python tools/check_repo.py
 
 ### What it checks
 
-1. **Required files:** every expected file exists as a non-empty regular file (15 in total) — [README.md](../README.md), `.gitignore`, `.gitattributes`, `.editorconfig`, `.env.example`, the seven docs under `docs/` (`README.md`, `mvp-scope.md`, `architecture.md`, `pilot-offer.md`, `runbook.md`, `decisions/0001-stack.md`, `decisions/0002-engine-service.md`, indexed in [docs/README.md](../docs/README.md)), this README, `tools/check_repo.py`, and `templates/pilot-onboarding.md`.
+1. **Required files:** every expected file exists as a non-empty regular file (14 in total) — [README.md](../README.md), `.gitignore`, `.gitattributes`, `.editorconfig`, `.env.example`, the six docs under `docs/` (`README.md`, `mvp-scope.md`, `architecture.md`, `runbook.md`, `decisions/0001-stack.md`, `decisions/0002-engine-service.md`, indexed in [docs/README.md](../docs/README.md)), this README, `tools/check_repo.py`, and `templates/pilot-onboarding.md`.
 2. **Local Markdown links and images:** scans every `.md` file outside `.git` for inline links and images (`[text](target)` and `![alt](target)`). It ignores fenced code blocks, inline code spans, empty targets, pure anchors, and any target with a URL scheme (`http`, `https`, `mailto`, `tel`, `data`, and similar). For local targets it strips `#fragment` and `?query`, percent-decodes, resolves relative to the containing file (or the repository root for a leading `/`), and checks that the target exists inside the repository with matching letter case.
 3. **Env files:** no file named `.env` or `.env.*` exists anywhere outside `.git`, except `.env.example`.
 4. **Limited accidental-secret scan:** scans text files outside `.git`, `target` (Rust/Cargo build outputs), and common cache, virtualenv, and dependency directories against a few high-signal patterns only:
@@ -34,7 +34,7 @@ python tools/check_repo.py
 - **Not a content validator.** It does not check prose, factual accuracy, ticket terminology, ADR status, or whether configuration values are sensible.
 - **Scope of the file scan:** the secret scan skips binary files and common ignored/vendor/build directories (`.git`, `target` for Cargo/Rust build outputs, virtualenvs, `node_modules`, Python caches). The env-file check skips `.git` and `target`.
 - **Required-file list is fixed in the script:** adding a new required doc means updating `REQUIRED_FILES` in `tools/check_repo.py`.
-- **Local-only files skipped:** git-ignored coding-agent files (`AGENTS.md`, `opencode.json`, `.opencode/`) are excluded from the link and secret scans, so results match a fresh clone.
+- **Local-only files skipped:** git-ignored local files (`AGENTS.md`, `opencode.json`, `.opencode/`, `SUUSERREADME.md`) are excluded from the link and secret scans, so results match a fresh clone.
 
 ## ODK form build
 
@@ -65,7 +65,7 @@ python tools/n8n_dispatch_drill.py --keep-temp
 - **Requirements:** Python 3.9+ (standard library only), Docker daemon, the `n8nio/n8n:3.7.7` Docker image available locally (pull it first; the drill never pulls), and the local Compose stack healthy at `http://127.0.0.1:8080` (override with `FB_BASE_URL`; `FB_BOOTSTRAP_TOKEN` defaults to the local Compose value). Exits `0` on PASS and `1` on any failure.
 - **Behaviour:** seeds synthetic engine data (tenant, factory, asset, operator member/token, three `ticket.new` recipients), creates one ticket so three outbox rows enqueue, and starts a loopback stdlib stub that imitates the WhatsApp Cloud API messages endpoint (200 for one recipient, 500 for the second, 400 for the third; validates bearer token, path, and template payload shape). It builds a private temporary CLI copy of `integrations/n8n/factoryboy-notification-dispatcher.json` (Schedule Trigger swapped for Execute Workflow Trigger; synthetic CONFIG/credentials), initializes a temporary n8n data directory, imports the workflow and credentials with n8n 3.7.7, and executes it. It verifies the execution summary, provider requests, and engine outbox states (`sent`, `retry_scheduled`, `failed_permanent`, attempt counts, sanitized errors, 60-second retry backoff), then reruns immediately (no claimable rows: zero provider calls, no state change) and runs an unedited placeholder copy (fails at **Build Config** before any HTTP request).
 - **Verified locally (2026-12-31):** PASS with 40 checks against the local synthetic-data stack on 2026-12-31. See [integrations/n8n/README.md](../integrations/n8n/README.md#dispatcher-local-verification-2026-12-31) for the check table and To-verify register.
-- **Limitations:** synthetic local test only; it does not call Meta's real WhatsApp Cloud API and does not validate template approval, opt-in, provider rates, or delivery receipts. It uses a private temporary directory and removes it on success (`--keep-temp` keeps it for debugging); never point it at shared or non-local data.
+- **Limitations:** synthetic local test only; it does not call Meta's real WhatsApp Cloud API and does not validate template approval, opt-in, provider limits, or delivery receipts. It uses a private temporary directory and removes it on success (`--keep-temp` keeps it for debugging); never point it at shared or non-local data.
 
 ## Indexing and search notes
 

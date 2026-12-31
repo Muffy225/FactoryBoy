@@ -26,7 +26,6 @@ REQUIRED_FILES = (
     "docs/README.md",
     "docs/mvp-scope.md",
     "docs/architecture.md",
-    "docs/pilot-offer.md",
     "docs/runbook.md",
     "docs/decisions/0001-stack.md",
     "docs/decisions/0002-engine-service.md",
@@ -41,7 +40,7 @@ ENV_SCAN_SKIP_DIRS = {".git", "target"}
 
 # Local-only coding-agent files (git-ignored; not part of the published tree).
 # The checker skips them so results are the same locally and in a fresh clone.
-LOCAL_ONLY_FILES = {"AGENTS.md", "opencode.json"}
+LOCAL_ONLY_FILES = {"AGENTS.md", "opencode.json", "SUUSERREADME.md"}
 LOCAL_ONLY_DIRS = {".opencode"}
 
 # Directories skipped by the limited secret scan (VCS, virtualenvs, caches, dependencies, Rust build outputs).
