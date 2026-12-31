@@ -53,6 +53,20 @@ python tools/build_odk_forms.py --force
 - **Verified locally (2026-12-31):** `python tools/build_odk_forms.py --validate` exited `0`; no pyxform warnings; both forms printed `>> Xform is valid!`; repeat builds were byte-identical.
 - **Limitations:** offline artifact validation only; not device-tested and not deployed to a production ODK Central instance (the forms were uploaded, published with media, and exercised on a local self-hosted ODK Central instance on 2026-12-31; see [integrations/odk/README.md](../integrations/odk/README.md#live-local-odk-central-test-2026-12-31)). Details are in [integrations/odk/README.md](../integrations/odk/README.md) and [docs/odk-form-design.md](../docs/odk-form-design.md).
 
+## n8n notification dispatcher drill
+
+Run from the repository root against the running local Compose stack:
+
+```text
+python tools/n8n_dispatch_drill.py
+python tools/n8n_dispatch_drill.py --keep-temp
+```
+
+- **Requirements:** Python 3.9+ (standard library only), Docker daemon, the `n8nio/n8n:3.7.7` Docker image available locally (pull it first; the drill never pulls), and the local Compose stack healthy at `http://127.0.0.1:8080` (override with `FB_BASE_URL`; `FB_BOOTSTRAP_TOKEN` defaults to the local Compose value). Exits `0` on PASS and `1` on any failure.
+- **Behaviour:** seeds synthetic engine data (tenant, factory, asset, operator member/token, three `ticket.new` recipients), creates one ticket so three outbox rows enqueue, and starts a loopback stdlib stub that imitates the WhatsApp Cloud API messages endpoint (200 for one recipient, 500 for the second, 400 for the third; validates bearer token, path, and template payload shape). It builds a private temporary CLI copy of `integrations/n8n/factoryboy-notification-dispatcher.json` (Schedule Trigger swapped for Execute Workflow Trigger; synthetic CONFIG/credentials), initializes a temporary n8n data directory, imports the workflow and credentials with n8n 3.7.7, and executes it. It verifies the execution summary, provider requests, and engine outbox states (`sent`, `retry_scheduled`, `failed_permanent`, attempt counts, sanitized errors, 60-second retry backoff), then reruns immediately (no claimable rows: zero provider calls, no state change) and runs an unedited placeholder copy (fails at **Build Config** before any HTTP request).
+- **Verified locally (2026-12-31):** PASS with 40 checks against the local synthetic-data stack on 2026-12-31. See [integrations/n8n/README.md](../integrations/n8n/README.md#dispatcher-local-verification-2026-12-31) for the check table and To-verify register.
+- **Limitations:** synthetic local test only; it does not call Meta's real WhatsApp Cloud API and does not validate template approval, opt-in, provider rates, or delivery receipts. It uses a private temporary directory and removes it on success (`--keep-temp` keeps it for debugging); never point it at shared or non-local data.
+
 ## Indexing and search notes
 
 - For now, use Git and a `.gitignore`-aware `rg` (ripgrep) for text search. Engine source files live under `engine/` (Rust workspace, C++ transition module, SQL migration, and end-to-end tests); they are not required by this checker.

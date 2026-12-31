@@ -1,0 +1,289 @@
+{
+  "id": "factoryboyNotifyDispatch",
+  "name": "FactoryBoy Notification Dispatcher",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "b2000000-0000-4000-8000-000000000001",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Configure these values for the pilot deployment before activating the workflow.\n// Use placeholder values only in this repository; keep real IDs and URLs out of Git.\nconst CONFIG = {\n  engine_base_url: 'REPLACE_WITH_ENGINE_BASE_URL', // e.g. http://host.docker.internal:8080 (no trailing slash)\n  tenant_id: 'REPLACE_WITH_TENANT_UUID',\n  factory_id: 'REPLACE_WITH_FACTORY_UUID',\n  claim_limit: 20, // 1..100\n  lease_seconds: 120, // 1..600; must exceed the WhatsApp HTTP timeout (30s in Send WhatsApp)\n  whatsapp_api_base_url: 'https://graph.facebook.com', // override only for a local stub\n  whatsapp_api_version: 'REPLACE_WITH_WHATSAPP_GRAPH_API_VERSION', // e.g. the Graph API version from your Meta app (To verify)\n  whatsapp_phone_number_id: 'REPLACE_WITH_WHATSAPP_PHONE_NUMBER_ID',\n  whatsapp_template_name: 'REPLACE_WITH_WHATSAPP_TEMPLATE_NAME',\n  whatsapp_template_language: 'REPLACE_WITH_WHATSAPP_TEMPLATE_LANGUAGE',\n};\n\nconst placeholders = Object.entries(CONFIG).filter(\n  ([, value]) => typeof value === 'string' && value.startsWith('REPLACE_WITH_'),\n);\nif (placeholders.length > 0) {\n  throw new Error(\n    'Edit CONFIG in the Build Config node before running: ' +\n      placeholders.map(([key]) => key).join(', '),\n  );\n}\n\nconst claimLimit = Number(CONFIG.claim_limit);\nif (!Number.isInteger(claimLimit) || claimLimit < 1 || claimLimit > 100) {\n  throw new Error('CONFIG.claim_limit must be an integer between 1 and 100');\n}\nconst leaseSeconds = Number(CONFIG.lease_seconds);\nif (!Number.isInteger(leaseSeconds) || leaseSeconds < 1 || leaseSeconds > 600) {\n  throw new Error('CONFIG.lease_seconds must be an integer between 1 and 600');\n}\n\nconst engineBase = String(CONFIG.engine_base_url).replace(/\\/+$/, '');\nconst whatsappBase = String(CONFIG.whatsapp_api_base_url).replace(/\\/+$/, '');\nif (!/^https?:\\/\\//.test(engineBase) || !/^https?:\\/\\//.test(whatsappBase)) {\n  throw new Error(\n    'CONFIG.engine_base_url and CONFIG.whatsapp_api_base_url must start with http:// or https://',\n  );\n}\n\nconst templateName = String(CONFIG.whatsapp_template_name).trim();\nconst templateLanguage = String(CONFIG.whatsapp_template_language).trim();\nconst apiVersion = encodeURIComponent(String(CONFIG.whatsapp_api_version).trim());\nconst phoneNumberId = encodeURIComponent(String(CONFIG.whatsapp_phone_number_id).trim());\nif (!templateName || !templateLanguage || !apiVersion || !phoneNumberId) {\n  throw new Error(\n    'WhatsApp template name, template language, API version, and phone number ID must be non-empty',\n  );\n}\n\nconst tenantId = encodeURIComponent(String(CONFIG.tenant_id));\nconst factoryId = encodeURIComponent(String(CONFIG.factory_id));\nconst factoryScope = `${engineBase}/v1/tenants/${tenantId}/factories/${factoryId}`;\n\nreturn [\n  {\n    json: {\n      claim_url: `${factoryScope}/notifications/claim`,\n      outcome_url_prefix: `${factoryScope}/notifications/`,\n      whatsapp_messages_url: `${whatsappBase}/${apiVersion}/${phoneNumberId}/messages`,\n      whatsapp_template_name: templateName,\n      whatsapp_template_language: templateLanguage,\n      claim_limit: claimLimit,\n      lease_seconds: leaseSeconds,\n    },\n  },\n];"
+      },
+      "id": "b2000000-0000-4000-8000-000000000002",
+      "name": "Build Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.claim_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ limit: $json.claim_limit, lease_seconds: $json.lease_seconds }) }}",
+        "options": {}
+      },
+      "id": "b2000000-0000-4000-8000-000000000003",
+      "name": "Claim Notifications",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        440,
+        0
+      ],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "factoryboy-engine-dispatcher",
+          "name": "FactoryBoy Engine Dispatcher Token"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const config = $('Build Config').first().json;\nconst body = $input.first().json;\nif (!body || !Array.isArray(body.claimed)) {\n  throw new Error('Claim response does not contain a claimed array');\n}\nconst claimed = body.claimed;\nif (typeof body.count === 'number' && body.count !== claimed.length) {\n  throw new Error(\n    `Claim response count ${body.count} does not match claimed array length ${claimed.length}`,\n  );\n}\nif (claimed.length === 0) {\n  return [];\n}\n\nfunction normalizePhone(raw) {\n  return String(raw == null ? '' : raw).replace(/[^0-9]/g, '');\n}\n\nfunction singleLine(text) {\n  return String(text)\n    .replace(/[\\u0000-\\u001f\\u007f]+/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim()\n    .slice(0, 900);\n}\n\nfunction summaryFor(row) {\n  const ticket = row.ticket_id || 'unknown-ticket';\n  const asset = row.asset_id || 'unknown-asset';\n  const cycle = row.cycle_no == null ? '?' : row.cycle_no;\n  const purpose = String(row.purpose || 'notification');\n  if (purpose === 'ticket.new') {\n    return `New breakdown ticket ${ticket} reported for asset ${asset} (cycle ${cycle}).`;\n  }\n  if (purpose === 'ticket.reopened') {\n    return `Ticket ${ticket} reopened for asset ${asset} (cycle ${cycle}).`;\n  }\n  if (purpose === 'escalation') {\n    return `Escalation: ticket ${ticket} for asset ${asset} is still unacknowledged (cycle ${cycle}).`;\n  }\n  return `FactoryBoy ${purpose} notification for ticket ${ticket}, asset ${asset}, cycle ${cycle}.`;\n}\n\nconst items = [];\nfor (const [index, row] of claimed.entries()) {\n  if (!row || typeof row !== 'object') {\n    throw new Error(`Claimed notification at index ${index} is not an object`);\n  }\n  const missing = [];\n  if (!row.outbox_id) missing.push('outbox_id');\n  if (!row.recipient) missing.push('recipient');\n  if (!row.purpose) missing.push('purpose');\n  if (!row.ticket_id) missing.push('ticket_id');\n  if (missing.length > 0) {\n    throw new Error(\n      `Claimed notification at index ${index} is missing required field(s): ${missing.join(', ')}`,\n    );\n  }\n  const summary = singleLine(summaryFor(row));\n  const payload = {\n    messaging_product: 'whatsapp',\n    to: normalizePhone(row.recipient),\n    type: 'template',\n    template: {\n      name: config.whatsapp_template_name,\n      language: { code: config.whatsapp_template_language },\n      components: [\n        {\n          type: 'body',\n          parameters: [{ type: 'text', text: summary }],\n        },\n      ],\n    },\n  };\n  items.push({\n    json: {\n      outbox_id: row.outbox_id,\n      purpose: row.purpose,\n      ticket_id: row.ticket_id,\n      asset_id: row.asset_id || null,\n      cycle_no: row.cycle_no,\n      recipient: row.recipient,\n      attempt_count: row.attempt_count,\n      summary,\n      whatsapp_url: config.whatsapp_messages_url,\n      outcome_url: `${config.outcome_url_prefix}${encodeURIComponent(row.outbox_id)}/outcome`,\n      payload,\n    },\n  });\n}\nreturn items;"
+      },
+      "id": "b2000000-0000-4000-8000-000000000004",
+      "name": "Prepare Messages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.whatsapp_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.payload) }}",
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "b2000000-0000-4000-8000-000000000005",
+      "name": "Send WhatsApp",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        880,
+        0
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "whatsapp-cloud-api-token",
+          "name": "WhatsApp Cloud API Token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const prepared = $('Prepare Messages').all();\nconst results = $input.all();\nif (results.length !== prepared.length) {\n  throw new Error(\n    `WhatsApp node returned ${results.length} item(s) for ${prepared.length} prepared notification(s)`,\n  );\n}\n\nfunction cleanText(text) {\n  return String(text == null ? '' : text)\n    .replace(/[\\u0000-\\u001f\\u007f]+/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim();\n}\n\nfunction sanitizeError(text) {\n  return cleanText(text).slice(0, 500);\n}\n\nfunction providerMessage(body) {\n  if (typeof body === 'string') {\n    try {\n      body = JSON.parse(body);\n    } catch (error) {\n      return cleanText(body);\n    }\n  }\n  if (body && typeof body === 'object') {\n    if (body.error && typeof body.error === 'object' && body.error.message) {\n      return cleanText(body.error.message);\n    }\n    if (typeof body.error === 'string') return cleanText(body.error);\n    if (body.message) return cleanText(body.message);\n  }\n  return '';\n}\n\nconst items = [];\nfor (let index = 0; index < results.length; index++) {\n  const src = prepared[index] && prepared[index].json;\n  if (!src) {\n    throw new Error(`Missing prepared notification for WhatsApp result index ${index}`);\n  }\n  const raw = results[index].json || {};\n  let status = 0;\n  let networkError = '';\n\n  if (typeof raw.statusCode === 'number') {\n    status = raw.statusCode;\n  } else if (raw.error) {\n    const code = raw.error.code || (raw.details && raw.details.httpCode) || '';\n    networkError = cleanText(`${raw.error.message || 'network error'} ${code}`.trim()) || 'network error';\n  } else {\n    networkError = 'missing HTTP status from WhatsApp request';\n  }\n\n  let result;\n  if (status >= 200 && status < 300) {\n    result = 'sent';\n  } else if (status === 0 || status === 408 || status === 429 || status >= 500) {\n    result = 'retry';\n  } else if (status >= 400) {\n    result = 'failed_permanent';\n  } else {\n    // Unexpected status (for example an unfollowed redirect): treat as retryable.\n    result = 'retry';\n  }\n\n  let errorText = '';\n  if (result !== 'sent') {\n    const detail = providerMessage(raw.body);\n    const text = status > 0\n      ? `HTTP ${status}${detail ? `: ${detail}` : ''}`\n      : networkError;\n    errorText = sanitizeError(text) || `WhatsApp request failed (HTTP ${status})`;\n  }\n\n  let providerMessageId = null;\n  if (result === 'sent' && raw.body && typeof raw.body === 'object') {\n    const messages = raw.body.messages;\n    if (Array.isArray(messages) && messages[0] && messages[0].id) {\n      providerMessageId = String(messages[0].id);\n    }\n  }\n\n  const out = {\n    outbox_id: src.outbox_id,\n    purpose: src.purpose,\n    ticket_id: src.ticket_id,\n    asset_id: src.asset_id,\n    cycle_no: src.cycle_no,\n    result,\n    http_status: status,\n    provider_message_id: providerMessageId,\n    outcome_url: src.outcome_url,\n  };\n  if (result !== 'sent') {\n    out.error = errorText;\n  }\n  items.push({ json: out });\n}\nreturn items;"
+      },
+      "id": "b2000000-0000-4000-8000-000000000006",
+      "name": "Classify Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.outcome_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.result === 'sent' ? { result: 'sent' } : { result: $json.result, error: $json.error }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "id": "b2000000-0000-4000-8000-000000000007",
+      "name": "Record Outcome",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [
+        1320,
+        0
+      ],
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "factoryboy-engine-dispatcher",
+          "name": "FactoryBoy Engine Dispatcher Token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const classified = $('Classify Results').all();\nconst outcomes = $input.all();\nif (outcomes.length !== classified.length) {\n  throw new Error(\n    `Outcome node returned ${outcomes.length} item(s) for ${classified.length} classified notification(s)`,\n  );\n}\n\nconst summary = [];\nconst failures = [];\nfor (let index = 0; index < outcomes.length; index++) {\n  const src = classified[index] && classified[index].json;\n  if (!src) {\n    throw new Error(`Missing classified notification for outcome index ${index}`);\n  }\n  const raw = outcomes[index].json || {};\n  const outcomeStatus = typeof raw.statusCode === 'number' ? raw.statusCode : 0;\n  const outcomeRecorded = outcomeStatus >= 200 && outcomeStatus < 300;\n  if (!outcomeRecorded) {\n    failures.push(`${src.outbox_id} (HTTP ${outcomeStatus})`);\n  }\n  summary.push({\n    json: {\n      outbox_id: src.outbox_id,\n      purpose: src.purpose,\n      ticket_id: src.ticket_id,\n      asset_id: src.asset_id,\n      cycle_no: src.cycle_no,\n      result: src.result,\n      http_status: src.http_status,\n      provider_message_id: src.provider_message_id || null,\n      outcome_status: outcomeStatus,\n      outcome_recorded: outcomeRecorded,\n    },\n  });\n}\n\nif (failures.length > 0) {\n  throw new Error(\n    `Failed to record dispatch outcome for outbox row(s): ${failures.join(', ')}`,\n  );\n}\nreturn summary;"
+      },
+      "id": "b2000000-0000-4000-8000-000000000008",
+      "name": "Summarize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        0
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Build Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Config": {
+      "main": [
+        [
+          {
+            "node": "Claim Notifications",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim Notifications": {
+      "main": [
+        [
+          {
+            "node": "Prepare Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Messages": {
+      "main": [
+        [
+          {
+            "node": "Send WhatsApp",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send WhatsApp": {
+      "main": [
+        [
+          {
+            "node": "Classify Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Classify Results": {
+      "main": [
+        [
+          {
+            "node": "Record Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record Outcome": {
+      "main": [
+        [
+          {
+            "node": "Summarize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}

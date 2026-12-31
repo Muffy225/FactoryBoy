@@ -30,7 +30,7 @@ ODK Collect ---> ODK Central (raw evidence, linked corrections)
                        | submission references
                        v
                     n8n (stateless orchestration; no durable business state)
-                       |  forwarding workflow built locally; dispatcher proposed
+                       |  forwarding + dispatcher workflows built locally
                        v
       Rust API + C++ transition engine  <----> WhatsApp Cloud API (outbound)
       (sole writer of engine-managed state)
@@ -55,7 +55,7 @@ ODK Collect ---> ODK Central (raw evidence, linked corrections)
 - **ODK Central** owns raw evidence; PostgreSQL stores only source references (`source_submission_id`, `source_form_version`), never raw photos or free-text evidence.
 - **No dual writers:** never run Baserow and the engine as competing ticket authorities.
 
-Locally implemented: the Rust API + C++ engine, PostgreSQL, Redis, MongoDB, the engine-served minimal `/action` lifecycle page ([ADR 0005](docs/decisions/0005-lifecycle-action-and-reporter-attribution.md), Proposed), the ODK form artifacts, and the ODK-to-engine n8n forwarding workflow. Not deployed or connected as production services: ODK Central, n8n, Baserow, WhatsApp. The notification dispatcher/WhatsApp workflow, outbound owner-summary delivery, and deployed/live integrations remain partial or proposed.
+Locally implemented: the Rust API + C++ engine, PostgreSQL, Redis, MongoDB, the engine-served minimal `/action` lifecycle page ([ADR 0005](docs/decisions/0005-lifecycle-action-and-reporter-attribution.md), Proposed), the ODK form artifacts, the ODK-to-engine n8n forwarding workflow, and the n8n notification dispatcher workflow (tested against a local WhatsApp Cloud API stub; not called against the real provider). Not deployed or connected as production services: ODK Central, n8n, Baserow, WhatsApp. Real WhatsApp provider delivery, outbound owner-summary delivery, and deployed/live integrations remain partial or proposed.
 
 ## Ticket workflow and roles
 
@@ -104,7 +104,7 @@ Roles are **proposed** and unverified. The local prototype provides bearer-token
 | ODK forms | `factoryboy_breakdown` and `factoryboy_breakdown_correction`, version `2026123101`; XLSForms, generated XForms, synthetic media | Built and validated offline (pyxform 5.0.0, ODK Validate); exercised on a local self-hosted ODK Central instance |
 | ODK ingestion endpoint | `POST /v1/tenants/{tenant_id}/factories/{factory_id}/ingest/odk/submissions` with optional `reporter` attribution | Implemented locally; e2e sections 22 and 24 pass |
 | n8n forwarding workflow | `integrations/n8n/factoryboy-odk-forwarding.json`, tested with n8n 3.7.7 | Built and tested locally; not deployed |
-| Notification dispatcher | Not built | Pending; engine claim/outcome and escalation scheduler are implemented |
+| Notification dispatcher workflow | `integrations/n8n/factoryboy-notification-dispatcher.json`, tested with n8n 3.7.7 and a local WhatsApp Cloud API stub | Built and tested locally (`tools/n8n_dispatch_drill.py`, 40 checks); real WhatsApp provider not called; not deployed |
 | Lifecycle action page | `GET /action` and `GET /v1/me` ([ADR 0005](docs/decisions/0005-lifecycle-action-and-reporter-attribution.md), Proposed) | Implemented locally; HTTP contract tested, browser/device UAT To verify |
 
 ## Work progress
@@ -114,9 +114,9 @@ Roles are **proposed** and unverified. The local prototype provides bearer-token
 | Engine core: C++ transition engine, Rust domain/FFI, API, PostgreSQL ledger/persistence, Redis, MongoDB timeline | **Completed** (local synthetic prototype) | None | Exhaustive transition matrix, event-time and digest rules, idempotent ledger, timeline projection, 44 Rust tests, 4,304 e2e checks |
 | Ticketing, directory/QR reads, PM register, owner-summary metrics/snapshots, ODK ingestion, prototype auth subset, `/action` page | **Completed** (local synthetic prototype) | None for local scope | All covered by e2e sections 13-24 and documented in [docs/architecture.md](docs/architecture.md) |
 | Prototype auth and pilot hardening | **Partial** | Small-Medium (deployment) | Bearer tokens, memberships, rotation/revocation, `/v1/me`, production-mode bootstrap gating, first-admin CLI, ingest-service flag done locally; production identity/SSO/MFA and TLS **To verify** |
-| Notification subsystem | **Partial** | Medium | Engine outbox, recipient/escalation configuration, claim/outcome lease interface, and escalation scheduler done locally; n8n dispatcher and WhatsApp Cloud API path not built |
+| Notification subsystem | **Partial** | Medium | Engine outbox, recipient/escalation configuration, claim/outcome lease interface, escalation scheduler, and n8n notification dispatcher workflow (local WhatsApp Cloud API stub) done locally; real WhatsApp Cloud API provider/template/opt-in delivery and deployed activation **To verify** |
 | ODK framework | **Partial** | Small-Medium | Form design, XLSForms/XForms, synthetic media, offline validation, local Central upload/publish/submission exercise, forwarding workflow done; ODK Collect device UAT, deployed Central, correction ingestion **To verify** |
-| n8n framework | **Partial** | Medium | ODK-to-engine forwarding workflow built and locally tested; notification dispatcher/WhatsApp not built; outbound owner-summary delivery not built |
+| n8n framework | **Partial** | Medium | ODK-to-engine forwarding workflow and notification dispatcher workflow built and locally tested (including `tools/n8n_dispatch_drill.py`); real WhatsApp provider delivery and outbound owner-summary delivery not built |
 | Lifecycle action UI | **Partial** | Small-Medium | Minimal `/action` page and contract tests done; browser/device UAT, deployed TLS, and Baserow UI pending |
 | Baserow operational UI/config/projections | **Pending** (local API probe only) | Large | Baserow 3.0.3 API probed locally 2026-12-31 ([integrations/baserow/README.md](integrations/baserow/README.md)); schema/config, views, projection sync, and direct-edit freeze not built; engine-owned pilot configuration is the interim path (ADRs 0003/0004) |
 | Production deployment, secrets, backup/restore | **Partial** | Medium | Local Compose stack and local backup/restore drill exist; target deployment, TLS, secret manager, encryption/schedule **To verify** |
@@ -131,7 +131,7 @@ Roles are **proposed** and unverified. The local prototype provides bearer-token
 | `integrations/n8n/` | n8n workflow exports and README |
 | `integrations/baserow/` | Baserow API probe notes, proposed schema/projection plan, and To-verify register |
 | `docs/` | Architecture, pilot scope, ADRs, ODK form design, runbook, and documentation index |
-| `tools/` | Repository checker, local backup/restore drill, and ODK form builder |
+| `tools/` | Repository checker, local backup/restore drill, ODK form builder, and local n8n dispatcher drill |
 | `templates/` | Blank pilot onboarding template |
 | `compose.yaml` | Local synthetic-data stack (API, PostgreSQL, Redis, MongoDB) |
 | `.env.example` | Placeholder-only deployment input register |
@@ -139,11 +139,11 @@ Roles are **proposed** and unverified. The local prototype provides bearer-token
 ## Documentation
 
 - [docs/README.md](docs/README.md) - documentation index.
-- [docs/architecture.md](docs/architecture.md) - system architecture, ownership, engine slice contract, security, deployment, verification register (T1-T22).
+- [docs/architecture.md](docs/architecture.md) - system architecture, ownership, engine slice contract, security, deployment, verification register (T1-T23).
 - [docs/mvp-scope.md](docs/mvp-scope.md) - pilot scope, workflow, roles, evidence, PM register, metrics, acceptance scenarios.
 - [docs/odk-form-design.md](docs/odk-form-design.md) - ODK breakdown and linked correction form design, media contracts, ingestion boundary, UAT matrix, To-verify register.
 - [integrations/odk/README.md](integrations/odk/README.md) - form artifacts, build/validation, and local Central test notes.
-- [integrations/n8n/README.md](integrations/n8n/README.md) - n8n forwarding workflow, configuration, credentials, local test record, failure triage.
+- [integrations/n8n/README.md](integrations/n8n/README.md) - n8n forwarding and notification dispatcher workflows, configuration, credentials, local test records, failure triage.
 - [integrations/baserow/README.md](integrations/baserow/README.md) - Baserow local API probe, proposed schema/projections, To-verify register.
 - [docs/runbook.md](docs/runbook.md) - draft operating procedures.
 - [docs/decisions/0001-stack.md](docs/decisions/0001-stack.md) - proposed stack (partially superseded by ADR 0002).
@@ -170,6 +170,7 @@ Roles are **proposed** and unverified. The local prototype provides bearer-token
 | Local self-hosted ODK Central exercise | Forms uploaded/published with media; synthetic breakdown + correction submissions; OData and forwarding/replay verified (2026-12-31) |
 | n8n ODK forwarding workflow | Mock Central + live engine; local Central + n8n 3.7.7 + live engine; reporter attribution mapping (2026-12-31) |
 | Production gating, action page, reporter attribution | e2e sections 23-24; local n8n reporter mapping (2026-12-31) |
+| n8n notification dispatcher drill (`tools/n8n_dispatch_drill.py`) | PASS - 40 checks: claim, 3 provider outcomes (sent/retry/failed_permanent), outbox state/backoff, no-claim rerun, placeholder guard (n8n 3.7.7 + local WhatsApp stub + live engine, 2026-12-31) |
 | Baserow 3.0.3 local API probe | Account/workspace/database/table/field/row create-list-filter-update; database token permissions and read-only enforcement; token check (2026-12-31; synthetic temp instance; schema/projections not built) |
 
 ## Documentation conventions
@@ -197,6 +198,6 @@ Roles are **proposed** and unverified. The local prototype provides bearer-token
 | **Event ledger** | The append-only PostgreSQL `event_ledger` of processed event IDs, payload digests, outcomes, and recorded results written by the Rust API; the deduplication authority. |
 | **Idempotent replay** | Resubmitting the same `event_id` with the same payload digest returns the recorded outcome without mutation (`replayed: true` and `Idempotent-Replay: true` in the local API). Same `event_id` with a different payload is `event_id_conflict` (409) with no mutation. |
 | **Projection outbox** | PostgreSQL rows written in the same transaction as applied ticket changes, consumed by the worker to idempotently upsert MongoDB `ticket_events`. Not the notification outbox. |
-| **Outbox** | Durable queue of pending notifications with delivery state, written transactionally by the engine in the same PostgreSQL transaction as the ticket change or escalation firing (implemented locally with per-recipient rows, a dispatch claim/outcome lease interface, and the escalation scheduler); the n8n/WhatsApp dispatch execution is not built. |
+| **Outbox** | Durable queue of pending notifications with delivery state, written transactionally by the engine in the same PostgreSQL transaction as the ticket change or escalation firing (implemented locally with per-recipient rows, a dispatch claim/outcome lease interface, the escalation scheduler, and an n8n notification dispatcher workflow tested against a local WhatsApp API stub); real WhatsApp delivery is **To verify**. |
 | **PM** | Preventive maintenance: the pilot's asset list plus a checklist/register of due, overdue, and completed items, without an automatic recurrence engine. |
 | **Vertical slice** | Narrow local end-to-end implementation of the engine (tenant/factory/asset/ticket creation, transitions, ledger, timeline projection) on synthetic data; implemented and locally verified, not pilot-ready. |

@@ -1,8 +1,13 @@
 # FactoryBoy n8n Workflows
 
-Workflow exports for the proposed FactoryBoy pilot. The only workflow here is the **ODK → engine breakdown forwarding** workflow. The notification dispatcher/WhatsApp workflow, owner-summary delivery, and correction ingestion are **not built** (**To verify**).
+Workflow exports for the proposed FactoryBoy pilot. The repository contains two workflows: the **ODK → engine breakdown forwarding** workflow and the **notification dispatcher** workflow (engine outbox claim → WhatsApp Cloud API → outcome). Owner-summary delivery and ODK correction ingestion are **not built** (**To verify**).
 
-**Status (2026-12-31):** the forwarding workflow JSON is built and was tested **locally only** with n8n 3.7.7 (Docker): first against a local mock ODK Central OData endpoint, then against a local self-hosted ODK Central instance (synthetic data, self-signed TLS) and the live local Rust engine stack, and against a mock Central endpoint with reporter attribution through an ingest-service actor (see [Local verification (2026-12-31)](#local-verification-2026-12-31), [Live local ODK Central test (2026-12-31)](#live-local-odk-central-test-2026-12-31), and [Reporter attribution local test (2026-12-31)](#reporter-attribution-local-test-2026-12-31)). It has **not** been imported into a deployed n8n instance, tested against a deployed/production ODK Central version, or activated on a schedule. No credentials or real configuration values are stored here.
+**Status (2026-12-31):** both workflows are built and were tested **locally only** with n8n 3.7.7 (Docker) and the live local Rust engine stack.
+
+- **Forwarding:** tested against a local mock ODK Central OData endpoint, a local self-hosted ODK Central instance (synthetic data, self-signed TLS), and a mock Central endpoint with reporter attribution through an ingest-service actor (see [Local verification (2026-12-31)](#local-verification-2026-12-31), [Live local ODK Central test (2026-12-31)](#live-local-odk-central-test-2026-12-31), and [Reporter attribution local test (2026-12-31)](#reporter-attribution-local-test-2026-12-31)).
+- **Notification dispatcher:** tested against the live local engine plus a local stdlib stub imitating the WhatsApp Cloud API messages endpoint (`python tools/n8n_dispatch_drill.py`, 40 checks; see [Dispatcher local verification (2026-12-31)](#dispatcher-local-verification-2026-12-31)). It has **not** been called against Meta's real WhatsApp Cloud API.
+
+Neither workflow has been imported into a deployed n8n instance, activated on a schedule, or tested against a deployed/production ODK Central or WhatsApp Cloud API version. No credentials or real configuration values are stored here.
 
 Design and field contracts: [docs/odk-form-design.md](../../docs/odk-form-design.md). Form artifacts and media: [integrations/odk/README.md](../odk/README.md). Ownership rules: [docs/architecture.md](../../docs/architecture.md).
 
@@ -11,6 +16,7 @@ Design and field contracts: [docs/odk-form-design.md](../../docs/odk-form-design
 | Path | Purpose |
 | --- | --- |
 | `factoryboy-odk-forwarding.json` | n8n workflow export: polls ODK Central OData submissions for `factoryboy_breakdown`, resolves each effective `asset_code` to an engine `asset_id` via the QR lookup API, and posts the minimal ingestion body to the engine. Inactive on import. |
+| `factoryboy-notification-dispatcher.json` | n8n workflow export: polls the engine notification claim endpoint, sends WhatsApp Cloud API template messages, classifies provider/network outcomes, and records `sent`/`retry`/`failed_permanent` outcomes back to the engine. Inactive on import. |
 
 ## What the workflow does
 
@@ -80,6 +86,95 @@ Local CLI notes from the 2026-12-31 tests: `n8n import:credentials` fails with `
 - **No dead-letter store, quarantine, or alerting is built yet.** Operator triage (**To verify**): inspect the failed n8n execution and error, identify the submission id, fix the cause (for example sync `assets.csv` with the engine asset register, make the `reporters.csv` code match a provisioned `operator_reporter` actor or enable the forwarding actor as an ingest service, correct a clock/config problem), or handle the breakdown manually per [docs/runbook.md](../../docs/runbook.md). Never edit or delete raw submissions in ODK Central. An unknown/mismatched reporter fails with `400 invalid_request`; a non-ingest-service forwarding actor asserting a different reporter fails with `403 forbidden`. Reporter attribution is fixed at first ingest (the payload digest includes actor/role, so re-forwarding the same `submission_id` with a different `reporter` returns `409 event_id_conflict` and the original attribution stands); to correct attribution after ingest, use a new linked correction submission (correction ingestion not built) or the manual procedure.
 - **Pagination cap and engine rate limit:** the fetch cap is 25 pages × 100 rows = 2,500 rows per run, which is a fetch bound, not a processing target. Each submission costs two engine requests (QR lookup + ingest), and every scheduled run re-fetches and re-processes the whole lookback window, including replays. The engine applies a fixed-window per-tenant rate limit (default 120 requests/minute; see `engine/crates/api/src/config.rs`), so a window above roughly 60 submissions, or a replay backlog after an outage, will hit `429` and fail the run fast. Typical pilot volume (a few breakdowns a day) is not expected to reach this; for backfills or outage catch-up, raise the engine rate limit or reduce the window/backlog first (**To verify** against the deployed configuration). If a window exceeds the fetch cap, the remaining submissions wait for the next run.
 - **Maintainer note (n8n 3.7.7):** the HTTP Request node reads pagination settings from `options.pagination.pagination` (not `options.pagination` directly), and `completeExpression` must evaluate `true` when pagination is complete. Verified locally from the n8n 3.7.7 source and test runs.
+
+## Notification dispatcher workflow (claim -> WhatsApp Cloud API -> outcome)
+
+The notification dispatcher workflow (`factoryboy-notification-dispatcher.json`) closes the outbox loop that the engine-side claim/outcome interface and escalation scheduler were built for ([ADR 0003](../../docs/decisions/0003-pilot-decisions.md) decision 1). It is **built and tested locally only** with n8n 3.7.7, the live local engine stack, and a local stub imitating the WhatsApp Cloud API `POST /{version}/{phone_number_id}/messages` endpoint; it has **not** been called against Meta's real Graph API or a deployed n8n instance.
+
+1. **Schedule Trigger** - runs every 1 minute (editable in n8n).
+2. **Build Config** - holds the `CONFIG` block (see [Dispatcher configuration](#dispatcher-configuration)); validates ranges and builds the claim URL, outcome URL prefix, and WhatsApp messages URL. Fails immediately if any `REPLACE_WITH_*` placeholder remains, `claim_limit` is not 1-100, `lease_seconds` is not 1-600, or a URL/template value is invalid.
+3. **Claim Notifications** - `POST {engine_base_url}/v1/tenants/{tenant_id}/factories/{factory_id}/notifications/claim` with HTTP Bearer auth, `Accept: application/json`, and body `{limit, lease_seconds}`; node retries enabled (3 attempts, 2-second wait). A failed claim fails the run visibly.
+4. **Prepare Messages** - validates the claim response shape; returns zero items when `count` is 0, ending the run successfully without downstream calls. Otherwise builds one item per claimed row with a digit-only recipient (`to`), a single-line summary for `ticket.new`/`ticket.reopened`/`escalation`, and the WhatsApp template payload (`messaging_product: "whatsapp"`, `type: "template"`, one `body` component with one text parameter). The summary text removes control characters, collapses whitespace, and is capped at 900 characters; the approved template must accept one body parameter (**To verify**).
+5. **Send WhatsApp** - `POST {whatsapp_api_base_url}/{version}/{phone_number_id}/messages` with HTTP Bearer auth, `Accept: application/json`, and the per-item JSON body; request timeout 30 seconds; `neverError`/`fullResponse` plus `continueRegularOutput` capture HTTP errors and network failures as items instead of stopping the run. Node-level retry is intentionally **not** enabled to avoid immediate duplicate sends; retries happen through the engine outbox backoff.
+6. **Classify Results** - pairs each HTTP result with its prepared item and classifies: 2xx -> `sent`; 408/429/5xx/network error -> `retry`; other 4xx -> `failed_permanent`; unexpected non-2xx -> `retry`. Provider errors are sanitized to one line (<=500 characters, no control characters) for the engine `error` field; `sent` items omit `error` and keep the provider message id when present.
+7. **Record Outcome** - `POST {engine_base_url}/v1/tenants/{tenant_id}/factories/{factory_id}/notifications/{outbox_id}/outcome` with body `{result}` or `{result, error}`; `neverError`/`fullResponse` plus `continueRegularOutput` let all outcomes be attempted.
+8. **Summarize** - one item per dispatched notification (`outbox_id`, `purpose`, `ticket_id`, `asset_id`, `cycle_no`, `result`, `http_status`, `provider_message_id`, `outcome_status`, `outcome_recorded`). If any outcome call returned non-2xx, the node throws after all outcome attempts so the run fails visibly with the affected outbox ids.
+
+### Dispatcher data boundary and delivery semantics
+
+- **Sent to WhatsApp:** recipient phone number (digit-normalized from the engine recipient), template name/language, and one template body parameter containing ticket id, asset id, cycle number, and purpose. No raw ODK evidence or reporter personal data beyond the destination number required by the provider.
+- **Never sent to WhatsApp:** description, category, photo, reporter code, names, or other raw evidence.
+- **Engine state stays authoritative:** the dispatcher never touches PostgreSQL; it leases rows via the claim endpoint and records outcomes via the outcome endpoint. n8n holds no durable business state.
+- **Retry path:** `retry` returns the row to the engine with `retry_scheduled` and a 60-second backoff; the next scheduled run claims it again once due. After 5 attempts the engine makes the row `failed_permanent`. The default `lease_seconds` is 120 (greater than the 30-second provider timeout) so a lease does not expire mid-send; a slow/stuck execution still returns control to the engine retry path.
+- **Duplicate-send risk:** if the provider accepts a message but the response is lost or times out, the run records `retry` and a later attempt may send a second message unless WhatsApp supports idempotency. This is the same provider ambiguity documented in [docs/architecture.md](../../docs/architecture.md#notification-outbox-retry-and-failure); use the manual fallback rather than blind resend when investigating (**To verify**, T5-T7).
+- **Permanent provider errors:** 4xx responses other than 408/429 (for example invalid recipient or expired token) become `failed_permanent` and are visible through `GET .../notifications` for operator triage; they are not retried automatically.
+- **Empty claim:** when nothing is claimable the run succeeds with zero items after **Prepare Messages**; this is expected on an idle factory or while retry backoff is pending.
+- **Escalation rows:** the same workflow dispatches `escalation` rows using the same template and a single-line escalation summary; claimability/suppression is enforced by the engine. Only `ticket.new` was exercised in the local drill, so escalation dispatch through this workflow remains **To verify**.
+
+### Dispatcher configuration
+
+Edit the `CONFIG` object in the **Build Config** code node in your private n8n copy. Real values must never be committed to this repository.
+
+| Key | Placeholder / default in repo | Notes |
+| --- | --- | --- |
+| `engine_base_url` | `REPLACE_WITH_ENGINE_BASE_URL` | No trailing slash; from an n8n Docker container use a host-reachable address such as `http://host.docker.internal:8080`. |
+| `tenant_id` | `REPLACE_WITH_TENANT_UUID` | Target tenant UUID. |
+| `factory_id` | `REPLACE_WITH_FACTORY_UUID` | Target factory UUID. |
+| `claim_limit` | `20` | Integer 1-100. |
+| `lease_seconds` | `120` | Integer 1-600; keep it greater than the 30-second WhatsApp request timeout. |
+| `whatsapp_api_base_url` | `https://graph.facebook.com` | WhatsApp Cloud API base URL; override only for a local stub/test. |
+| `whatsapp_api_version` | `REPLACE_WITH_WHATSAPP_GRAPH_API_VERSION` | Graph API version from the Meta app (for example `vNN.N`); confirm the current supported version and template compatibility (**To verify**). |
+| `whatsapp_phone_number_id` | `REPLACE_WITH_WHATSAPP_PHONE_NUMBER_ID` | Sender phone number id from the WhatsApp Business account. |
+| `whatsapp_template_name` | `REPLACE_WITH_WHATSAPP_TEMPLATE_NAME` | Name of an approved WhatsApp template with exactly one body parameter (**To verify**). |
+| `whatsapp_template_language` | `REPLACE_WITH_WHATSAPP_TEMPLATE_LANGUAGE` | Approved template language code (for example `en` or `en_US`; confirm with the approved template). |
+
+The schedule interval is set on the **Schedule Trigger** node (default 1 minute). Templates must be approved by Meta and the recipient must have opted in before WhatsApp delivery is allowed; template wording, approval, language, and opt-in/`blocked` handling are **To verify** (T5-T7).
+
+### Dispatcher credentials
+
+No credentials are stored in this repository. The workflow JSON references two placeholder credential ids to create privately in n8n and select on the HTTP nodes after import:
+
+| Credential (suggested name) | n8n type | Used by | Contents / scope |
+| --- | --- | --- | --- |
+| `FactoryBoy Engine Dispatcher Token` | HTTP Bearer Auth (`httpBearerAuth`) | Claim Notifications, Record Outcome | Token of a platform-admin actor in the pilot: the claim and outcome endpoints are platform-admin only per [ADR 0003](../../docs/decisions/0003-pilot-decisions.md) (a least-privilege dispatcher credential is future hardening). Issue/rotate it with the engine admin API; never reuse a reporter credential. |
+| `WhatsApp Cloud API Token` | HTTP Bearer Auth (`httpBearerAuth`) | Send WhatsApp | Meta WhatsApp Cloud API access token (system-user token or equivalent per the deployed setup; **To verify** in the Meta app). Sent as `Authorization: Bearer <token>` to `{whatsapp_api_base_url}/{version}/{phone_number_id}/messages`. |
+
+### Dispatcher import and setup
+
+**To verify** against the deployed n8n and WhatsApp Cloud API versions.
+
+1. Create or select the platform-admin engine actor/token for the dispatcher and confirm a factory has active notification recipients configured.
+2. Prepare an approved WhatsApp message template with one body variable and confirm recipient opt-in; keep the template name, language, phone number id, and Graph API version private.
+3. Import `factoryboy-notification-dispatcher.json` into n8n (UI **Import from File** or CLI `import:workflow`). The workflow imports inactive.
+4. Create the two bearer credentials in n8n and select them on **Claim Notifications** / **Record Outcome** (engine dispatcher credential) and **Send WhatsApp** (WhatsApp credential).
+5. Edit the `CONFIG` block in **Build Config**, confirm the **Schedule Trigger** interval, and save.
+6. Test manually with a synthetic ticket and a test recipient: verify `GET .../notifications` shows the outbox row moving `pending` -> `claimed` -> `sent`, and check the provider message id. Then test a non-2xx provider response path if possible.
+7. Activate the workflow.
+
+### Dispatcher failure handling and triage
+
+- **Claim failure (401/403/5xx):** the run fails before any provider call; fix the engine URL, admin token, or engine availability. No rows are leased on a failed request.
+- **Provider outcome classification:** transient (408/429/5xx/network) rows become `retry_scheduled`; permanent 4xx rows become `failed_permanent`; successful rows become `sent` with no error. Inspect `GET .../notifications` (`state`, `attempt_count`, `next_attempt_at`, `last_error`) to see the history.
+- **Outcome endpoint failure:** the row remains `claimed` until its lease expires, then becomes claimable again. Because the message may already have been accepted by the provider, repeated sends are possible; triage manually and follow [docs/runbook.md](../../docs/runbook.md) before re-running. The **Summarize** node fails the execution and lists the affected outbox ids.
+- **Template/recipient/auth misconfiguration:** usually surfaces as permanent 4xx (`failed_permanent`) with a sanitized provider message in `last_error`; correct the template, recipient, or WhatsApp token and use an approved manual/replay procedure if a resend is needed.
+- **No dead-letter store or alerting is built yet.** Operator triage is manual via n8n execution history and `GET .../notifications`; the runbook fallback applies.
+
+### Dispatcher local verification (2026-12-31)
+
+**Verified locally (2026-12-31, synthetic data, n8n 3.7.7 + local WhatsApp stub + live local engine):** run `python tools/n8n_dispatch_drill.py` from the repository root with the Compose stack healthy and the `n8nio/n8n:3.7.7` image present. The drill is committed (`tools/n8n_dispatch_drill.py`); it uses a private temporary n8n data directory, synthetic credentials, and a stdlib stub server, writes nothing inside the repository, and removes its temp directory on success.
+
+| Check | Result |
+| --- | --- |
+| Synthetic seed | Bootstrap admin, tenant, factory, asset, operator member/token, three `ticket.new` recipients (`+919900000001/2/3`); one ticket created three `pending` outbox rows with zero attempts. PASS |
+| n8n execution | Workflow copy (Schedule Trigger swapped for Execute Workflow Trigger) imported with `import:workflow`; credentials imported privately after n8n initialized its data directory; run 1 succeeded and summarized 3 dispatched items. PASS |
+| WhatsApp payloads | Stub received exactly 3 requests on `/{version}/{phone_number_id}/messages` with the configured bearer token; each had `messaging_product=whatsapp`, `type=template`, template name/language from CONFIG, one `body` component with one text parameter containing the ticket id and no newlines/tabs/4+ spaces; recipients were digit-normalized. PASS |
+| Outcome classification | Provider 200 -> `sent` (provider message id captured), 500 -> `retry`, 400 -> `failed_permanent`; every outcome endpoint call returned 200. PASS |
+| Engine outbox state | One row each `sent` (attempt 1, null error), `retry_scheduled` (attempt 1, sanitized `HTTP 500` error, `next_attempt_at` about 60s ahead), `failed_permanent` (attempt 1, sanitized `HTTP 400` error); errors <=500 chars. PASS |
+| Immediate rerun (no claimable rows) | Execution succeeded, stopped at **Prepare Messages** with zero items, made no new provider requests, changed no outbox state, added no attempts. PASS |
+| Placeholder guard | Unedited workflow copy failed at **Build Config** naming the missing CONFIG keys, with zero provider requests and no new claims. PASS |
+| Drill result | `Result: PASS (n8n notification dispatcher drill; 40 checks)` |
+
+**Not done / To verify:** not called against Meta's real WhatsApp Cloud API; template approval/language/parameter contract, opt-in and provider `blocked` handling, provider-side rate limits, delivery receipts, and provider idempotency/duplicate risk are **To verify** (T5-T7). The workflow was not imported into a deployed n8n instance, activated on a schedule, or exercised with `escalation`/`ticket.reopened` rows in the local drill (the engine claim/outcome path for those rows is covered by engine e2e sections 19-20). The real Graph API version, phone number id, and access-token shape are **To verify** on the target deployment.
 
 ## Local verification (2026-12-31)
 
@@ -155,3 +250,7 @@ Local CLI notes from the 2026-12-31 tests: `n8n import:credentials` fails with `
 | Engine per-tenant rate limit (default 120 requests/minute) versus window size and backfills: two engine calls per submission, with replays re-processed every run. | To verify | Backfill/load check against the deployed engine configuration; confirm caps before pilot use. |
 | Correction-form exclusion and future correction ingestion/linking. | Exclusion verified locally (2026-12-31: separate correction form published and submitted; breakdown OData returned only the breakdown row); correction ingestion/linking not built (To verify) | Confirm corrections never enter this form's OData endpoint on deployed Central; design correction workflow. |
 | Env-var configuration alternative for n8n (`N8N_BLOCK_ENV_ACCESS_IN_NODE=false`). | To verify | Test on the deployed n8n version. |
+| Notification dispatcher workflow: engine claim/outcome, template payload, status classification, retry backoff, rerun no-op, placeholder guard. | Verified locally (2026-12-31; `python tools/n8n_dispatch_drill.py`, 40 checks, n8n 3.7.7 + local WhatsApp stub + live local engine; synthetic data only) | Re-run the drill on changes; no real WhatsApp provider was called. |
+| WhatsApp Cloud API template approval, language/parameter contract, phone number id, Graph API version, opt-in/`blocked` handling, India rates, delivery receipts, and duplicate-send behaviour on ambiguous timeouts. | To verify (T5-T7) | Meta app/template approval plus a real provider call against a test number; confirm before claiming message delivery. |
+| Dispatcher on a deployed n8n instance: UI import, credential selection, 1-minute schedule activation, execution retention/privacy, failure alerting, and least-privilege dispatcher credential. | To verify | Import and run in the deployed n8n instance; pilot dispatcher uses a platform-admin token per ADR 0003. |
+| Dispatcher handling of `ticket.reopened` and `escalation` rows. | To verify (engine claimability/outbox rows covered by e2e sections 19-20; only `ticket.new` was exercised in the local dispatcher drill) | Add rows of each purpose in a local drill or provider test. |
