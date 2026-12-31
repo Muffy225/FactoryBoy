@@ -35,6 +35,15 @@
         "url": "={{ $json.central_submissions_url }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpBasicAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
         "sendQuery": true,
         "specifyQuery": "keypair",
         "queryParameters": {
@@ -90,6 +99,15 @@
         "url": "={{ $json.asset_lookup_url }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpBearerAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
         "sendQuery": true,
         "specifyQuery": "keypair",
         "queryParameters": {
@@ -133,6 +151,15 @@
         "url": "={{ $json.ingest_url }}",
         "authentication": "genericCredentialType",
         "genericAuthType": "httpBearerAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
         "sendBody": true,
         "contentType": "json",
         "specifyBody": "json",

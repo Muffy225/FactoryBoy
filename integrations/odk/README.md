@@ -2,7 +2,7 @@
 
 Build tooling, generated XLSForms, and synthetic media templates for the FactoryBoy breakdown report and its linked correction form. Design rationale, field tables, media contracts, asset resolution, ingestion mapping, and the UAT matrix are in [docs/odk-form-design.md](../../docs/odk-form-design.md). Scope and evidence rules come from [docs/mvp-scope.md](../../docs/mvp-scope.md); raw evidence stays in ODK Central per [docs/architecture.md](../../docs/architecture.md#source-of-truth-matrix).
 
-**Status (2026-12-31):** forms are built and validated **offline locally** with pyxform 5.0.0 and the ODK Validate jar (see [Rebuild and validate locally](#rebuild-and-validate-locally)). They have **not** been uploaded or published to any ODK Central instance and are **not** device-tested on ODK Collect; see [Not yet done / To verify](#not-yet-done--to-verify). The ODK→engine n8n forwarding workflow is in [integrations/n8n/README.md](../n8n/README.md) (built and locally tested against a mock Central endpoint and the live local engine; not deployed or tested against a real ODK Central instance).
+**Status (2026-12-31):** forms are built and validated **offline locally** with pyxform 5.0.0 and the ODK Validate jar (see [Rebuild and validate locally](#rebuild-and-validate-locally)), and were uploaded, published with their three synthetic media attachments, and exercised with synthetic submissions on a **local self-hosted ODK Central instance** (Docker Compose, self-signed TLS; see [Live local ODK Central test (2026-12-31)](#live-local-odk-central-test-2026-12-31)). They are **not** deployed to a production ODK Central instance and are **not** device-tested on ODK Collect; see [Not yet done / To verify](#not-yet-done--to-verify). The ODK→engine n8n forwarding workflow is in [integrations/n8n/README.md](../n8n/README.md) (built and locally tested against a mock Central endpoint, the local Central instance, and the live local engine; not deployed).
 
 ## Artifact inventory
 
@@ -76,7 +76,7 @@ Exact field, media, and policy details: [docs/odk-form-design.md](../../docs/odk
 
 ## ODK Central upload and publish outline
 
-**To verify** against the deployed ODK Central version. The endpoint paths below were checked against central-backend source on **2026-12-31**, not executed against a live ODK Central instance in this environment. The deployed Central version, request/response details beyond the paths listed, and built-in role names are unverified.
+These endpoints were executed against a **local self-hosted ODK Central instance** on **2026-12-31** (see [Live local ODK Central test (2026-12-31)](#live-local-odk-central-test-2026-12-31)); they were checked against central-backend source before that. The deployed Central version, request/response details beyond the paths listed, and built-in role names on the deployed version remain **To verify**.
 
 | Step | Endpoint | Notes |
 | --- | --- | --- |
@@ -87,14 +87,24 @@ Exact field, media, and policy details: [docs/odk-form-design.md](../../docs/odk
 | 5. Publish draft | `POST /v1/projects/{projectId}/forms/{xmlFormId}/draft/publish` | Publishes the draft form version with its attachments. |
 | 6. Verify published attachments | `GET /v1/projects/{projectId}/forms/{xmlFormId}/attachments` | Confirm all three CSV attachments are present on the published form. |
 
-- **Permissions:** the Central web user needs `form.create`, `form.update`, and `submission.read`. The exact built-in role names that grant these permissions are **To verify** on the deployed version.
+- **Permissions:** the Central web user needs `form.create`, `form.update`, and `submission.read`. Locally (2026-12-31), upload/publish was performed by an admin web user and a dedicated web user granted the built-in project `viewer` role could read OData (`submission.read`); the exact built-in role names granting `form.create`/`form.update` and deployed-version permissions remain **To verify**.
 - **All media required:** both forms reference the three CSV lists. Publish each form with all three media attachments (`assets.csv`, `reporters.csv`, `categories.csv`) present; a published form missing an attachment will fail to load in ODK Collect (**To verify** against deployed versions).
 - **Same media set for both forms:** the main and correction forms both reference `assets.csv`, `reporters.csv`, and `categories.csv`; attach the same private per-factory media set to each published form.
 - Upload and publish against a test project first; keep real per-factory media and form copies private.
 
+## Live local ODK Central test (2026-12-31)
+
+**Verified locally (2026-12-31, synthetic data, local self-hosted ODK Central only; not a deployed or device test):**
+
+- Local ODK Central Docker Compose stack from `getodk/central` master commit `86631e1` (server submodule `e8e79703763fb06713b939f74fe010f51b39255f`), self-signed TLS on local-only ports 18080/18443, synthetic project `1`, admin web user created via the Central CLI, dedicated web user created via API and granted the built-in project `viewer` role.
+- Both `factoryboy_breakdown` and `factoryboy_breakdown_correction` uploaded as drafts, all three synthetic CSV media files uploaded to draft attachments, drafts published, and published attachments confirmed (`exists: true`).
+- Synthetic breakdown submission with a photo attachment accepted; the OData row exposed `__id = uuid:...`, `__system.formVersion = 2026123101`, top-level `asset_code`/`occurred_at` (`2026-12-31T04:00:36Z`), nested `asset_group`, and `__system.submissionDate`/`attachmentsPresent`. A synthetic correction submission was accepted on the separate correction form; the breakdown form's OData endpoint returned only the breakdown row and the correction form's OData endpoint returned only the correction row.
+- The n8n forwarding workflow copy pointed at this local Central instance created one engine ticket on first run and replayed idempotently on rerun; see [integrations/n8n/README.md](../n8n/README.md#live-local-odk-central-test-2026-12-31).
+- Not tested: ODK Collect device/offline behaviour, real per-factory media, deployed Central version, multi-row pagination (`@odata.nextLink`/`$skiptoken`), and correction ingestion/linking (not built).
+
 ## ODK Collect device test checklist
 
-**To verify** — none of these have been run on a device or against ODK Central. Record device model, Android version, ODK Collect version, and form version for each run.
+**To verify** — none of these have been run on a device; local Central API checks are recorded above. Record device model, Android version, ODK Collect version, and form version for each run.
 
 - [ ] **Offline load:** both forms load with no connectivity and all three media lists are present.
 - [ ] **QR scan:** scanning a valid asset QR label shows the matching asset confirmation. Confirm a QR-only submission is not blocked by the manual-selection constraint.
@@ -112,12 +122,12 @@ Exact field, media, and policy details: [docs/odk-form-design.md](../../docs/odk
 
 ## Not yet done / To verify
 
-- **Not uploaded or published** to any ODK Central instance; no Central API call has been exercised from this repository.
+- **Not deployed or published** to a production/deployed ODK Central instance; a local self-hosted Central instance was exercised on 2026-12-31 (see above) using temporary scripts outside the repository. The deployed Central version and production project setup remain **To verify**.
 - **Not device-tested** on ODK Collect; all checklist items above are unrun.
-- **Central compatibility To verify:** deployed ODK Central version, endpoint/query/body and attachment behaviour, publish semantics, attachment requirement for form loading, and exact built-in role names for `form.create`, `form.update`, and `submission.read`.
+- **Central compatibility To verify:** deployed ODK Central version, endpoint/query/body and attachment behaviour beyond the local test, publish semantics, attachment requirement for ODK Collect form loading, multi-row pagination, and exact built-in role names for `form.create`/`form.update` (upload/publish succeeded with an admin web user locally; `submission.read` worked with the built-in project `viewer` role).
 - **Real media not yet used:** only synthetic placeholder CSVs exist here; replacement with real per-factory asset lists (`name` = engine `qr_code`), opaque reporter codes, and categories is **To verify** and must stay private.
 - **Reporter-to-engine identity mapping** and **exact RFC 3339 serialization/timezone handling** of `occurred_at` in forwarding are **To verify**.
-- **n8n forwarding workflow** is built and locally tested only (2026-12-31; see [integrations/n8n/README.md](../n8n/README.md)): it resolves the effective `asset_code` via the engine QR lookup, forwards only the minimal ingestion body, and queries only the `factoryboy_breakdown` form so `factoryboy_breakdown_correction` submissions are not treated as new breakdowns. Live ODK Central and deployed n8n runtime remain **To verify**.
+- **n8n forwarding workflow** is built and locally tested (2026-12-31; see [integrations/n8n/README.md](../n8n/README.md)): it resolves the effective `asset_code` via the engine QR lookup, forwards only the minimal ingestion body, and queries only the `factoryboy_breakdown` form so `factoryboy_breakdown_correction` submissions are not treated as new breakdowns. The local Central instance and n8n 3.7.7 were exercised together on 2026-12-31; deployed ODK Central and deployed n8n runtime remain **To verify**.
 - **Correction ingestion/linking** in the engine/workflow is not built (**To verify**).
 - English-only form text; factory-language localisation is **To verify**.
 

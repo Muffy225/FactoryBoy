@@ -2,7 +2,7 @@
 
 Workflow exports for the proposed FactoryBoy pilot. The only workflow here is the **ODK → engine breakdown forwarding** workflow. The notification dispatcher/WhatsApp workflow, owner-summary delivery, and correction ingestion are **not built** (**To verify**).
 
-**Status (2026-12-31):** the forwarding workflow JSON is built and was tested **locally only** with n8n 3.7.7 (Docker), a local mock ODK Central OData endpoint, and the live local Rust engine stack on synthetic data (see [Local verification (2026-12-31)](#local-verification-2026-12-31)). It has **not** been imported into a deployed n8n instance, run against a real ODK Central instance, or activated on a schedule. No credentials or real configuration values are stored here.
+**Status (2026-12-31):** the forwarding workflow JSON is built and was tested **locally only** with n8n 3.7.7 (Docker): first against a local mock ODK Central OData endpoint, then against a local self-hosted ODK Central instance (synthetic data, self-signed TLS) and the live local Rust engine stack (see [Local verification (2026-12-31)](#local-verification-2026-12-31) and [Live local ODK Central test (2026-12-31)](#live-local-odk-central-test-2026-12-31)). It has **not** been imported into a deployed n8n instance, tested against a deployed/production ODK Central version, or activated on a schedule. No credentials or real configuration values are stored here.
 
 Design and field contracts: [docs/odk-form-design.md](../../docs/odk-form-design.md). Form artifacts and media: [integrations/odk/README.md](../odk/README.md). Ownership rules: [docs/architecture.md](../../docs/architecture.md).
 
@@ -16,7 +16,7 @@ Design and field contracts: [docs/odk-form-design.md](../../docs/odk-form-design
 
 1. **Schedule Trigger** — runs every 5 minutes (editable in n8n).
 2. **Build Window** — holds the `CONFIG` block (see [Configuration](#configuration)); computes the lookback start (`now` in UTC minus `lookback_minutes`, default 30) and builds the Central OData, engine QR lookup, and engine ingestion URLs. Fails immediately with an explicit message if any `REPLACE_WITH_*` placeholder remains or `lookback_minutes` is not a positive number.
-3. **Fetch ODK Submissions** — `GET {central_base_url}/v1/projects/{project_id}/forms/{form_id}.svc/Submissions` with HTTP Basic auth, query parameters `$filter=__system/submissionDate ge <since>` and `$top=100`, following `@odata.nextLink` pages (capped at 25 pages per run). It does not send `$orderby` (Central source check on 2026-12-31: `$orderby` with `$skiptoken` is unsupported; **To verify** on the deployed version).
+3. **Fetch ODK Submissions** — `GET {central_base_url}/v1/projects/{project_id}/forms/{form_id}.svc/Submissions` with HTTP Basic auth, an explicit `Accept: application/json` header, query parameters `$filter=__system/submissionDate ge <since>` and `$top=100`, following `@odata.nextLink` pages (capped at 25 pages per run). It does not send `$orderby` (Central source check on 2026-12-31: `$orderby` with `$skiptoken` is unsupported; **To verify** on the deployed version). The explicit `Accept: application/json` header is required by ODK Central: the n8n HTTP Request node's default multi-type `Accept` header receives `406` (`406.1 Requested format not acceptable`, allowed `application/json,json`); verified against the local Central instance on 2026-12-31 and fixed in the workflow export. The two engine HTTP nodes also send `Accept: application/json`.
 4. **Extract Submissions** — flattens the `value` array of every fetched page and maps only the fields the engine needs: `__id` → `submission_id`, `__system.formVersion` → `form_version`, `asset_code` → `asset_code`, `occurred_at` → `occurred_at`. Missing or blank required values fail the run with the submission id in the message. A window with no submissions yields zero items and ends the run successfully.
 5. **Lookup Asset by QR** — `GET {engine_base_url}/v1/tenants/{tenant_id}/factories/{factory_id}/assets/by-qr?qr_code=<asset_code>` with a bearer token; node retries enabled (3 attempts, 2-second wait).
 6. **Build Ingest Payload** — combines the lookup response `id` (engine `asset_id`) with the submission reference fields.
@@ -53,7 +53,7 @@ No credentials are stored in this repository. The workflow JSON references two p
 
 | Credential (suggested name) | n8n type | Used by | Contents / scope |
 | --- | --- | --- | --- |
-| `ODK Central web user` | HTTP Basic Auth (`httpBasicAuth`) | Fetch ODK Submissions | Username/password of a dedicated ODK Central **web user** with project access and `submission.read` permission. Central App Users are OpenRosa-only and are not used for OData (**To verify** on the deployed version; built-in role names are **To verify**). |
+| `ODK Central web user` | HTTP Basic Auth (`httpBasicAuth`) | Fetch ODK Submissions | Username/password of a dedicated ODK Central **web user** with project access and `submission.read` permission. Central App Users are OpenRosa-only and are not used for OData. Locally (2026-12-31), the built-in project `viewer` role granted `submission.read` and Basic-auth OData worked; deployed-version role names remain **To verify**. |
 | `FactoryBoy Engine Operator Token` | HTTP Bearer Auth (`httpBearerAuth`) | Lookup Asset by QR, Ingest ODK Submission | Token of an engine actor that holds an `operator_reporter` membership in the target factory (created via the admin API: `POST /v1/actors`, token rotate, `POST /v1/tenants/{tenant_id}/factories/{factory_id}/memberships`). |
 
 The JSON credential references (`odk-central-web-user`, `factoryboy-engine-operator`) are placeholders: after importing the workflow, create the credentials in n8n and re-select them on the three HTTP nodes (the two engine nodes share the bearer credential). Credentials are encrypted by n8n in its own data store; n8n receives no database credentials and talks only HTTP to ODK Central and the engine.
@@ -70,7 +70,7 @@ The JSON credential references (`odk-central-web-user`, `factoryboy-engine-opera
 6. Test manually with a synthetic submission in a test project/factory: check that one ticket appears in the engine (`New`, `event_id = odk:{submission_id}`), then run again and confirm replay (`replayed: true`, same ticket id, no duplicate).
 7. Activate the workflow.
 
-Local CLI notes from the 2026-12-31 test: `n8n import:credentials` fails with `No active encryption key found` against a brand-new data directory until n8n has been started once to create its encryption key; `n8n execute` requires an Execute Workflow Trigger node, so the scheduled workflow cannot be executed directly by that CLI command (use the n8n UI **Execute Workflow**, or a test copy with the trigger swapped).
+Local CLI notes from the 2026-12-31 tests: `n8n import:credentials` fails with `No active encryption key found` against a brand-new data directory until n8n has been started once to create/initialize its encryption key (verified in the live Central test: a short `n8n start` run on the data directory made `import:credentials` succeed); `n8n execute` requires an Execute Workflow Trigger node, so the scheduled workflow cannot be executed directly by that CLI command (use the n8n UI **Execute Workflow**, or a test copy with the trigger swapped).
 
 ## Failure handling and triage
 
@@ -83,7 +83,7 @@ Local CLI notes from the 2026-12-31 test: `n8n import:credentials` fails with `N
 
 ## Local verification (2026-12-31)
 
-**Verified locally (2026-12-31, synthetic data, mock Central + live local engine only):**
+**Verified locally (2026-12-31, synthetic data, mock Central + live local engine):**
 
 - Environment: Docker image `n8nio/n8n:3.7.7`; local mock ODK Central OData endpoint (Python stdlib HTTP server, not committed) implementing `GET /v1/projects/1/forms/factoryboy_breakdown.svc/Submissions` with Basic auth, `$filter`, `$top`, `$skiptoken`, and two pages (2 rows + 1 row) with `@odata.nextLink`; live local engine stack at `http://host.docker.internal:8080`; synthetic tenant/factory/asset and an actor with `operator_reporter` membership.
 - Workflow imported with `n8n import:workflow`; test credentials imported privately with `n8n import:credentials` (test-only values, not committed). Because `n8n execute` requires an Execute Workflow Trigger, the CLI test copy replaced the Schedule Trigger with an Execute Workflow Trigger; the committed workflow keeps the Schedule Trigger.
@@ -98,12 +98,31 @@ Local CLI notes from the 2026-12-31 test: `n8n import:credentials` fails with `N
 | Unknown asset QR | **Lookup Asset by QR** failed with the engine `404 not_found`; execution status `error`; no ticket created. PASS (expected failure path) |
 | Placeholder guard | Unedited workflow failed at **Build Window** listing the missing `CONFIG` keys; no HTTP request made. PASS |
 
+### Live local ODK Central test (2026-12-31)
+
+**Verified locally (2026-12-31, synthetic data, local self-hosted ODK Central + n8n 3.7.7 + live local engine):**
+
+- Environment: local ODK Central Docker Compose stack built from `getodk/central` master commit `86631e1` (server submodule `e8e79703763fb06713b939f74fe010f51b39255f`; self-signed TLS, local-only ports 18080/18443), synthetic project `1`, both forms published with all three synthetic CSV media attachments, one synthetic breakdown submission with a photo attachment, and one synthetic correction submission; `n8nio/n8n:3.7.7` Docker image; live local engine stack at `http://host.docker.internal:8080`; synthetic tenant/factory/asset and an `operator_reporter` actor. Test credentials and configuration stayed outside the repository.
+- Central setup exercised: admin web user created via the Central CLI; a dedicated web user created via `POST /v1/users`, granted the built-in project `viewer` role via `POST /v1/projects/1/assignments/viewer/{actor_id}` (the role includes `submission.read`), and used with HTTP Basic auth for OData. Forms uploaded as drafts, media uploaded to `draft/attachments/{name}`, drafts published, and published attachments confirmed; breakdown and correction submissions accepted, including the photo attachment.
+- Workflow copy: generated privately from the committed export with live URLs/IDs and `allowUnauthorizedCerts: true` for the self-signed local certificate only; imported with `n8n import:workflow`; credentials imported with `n8n import:credentials` after initializing the n8n data directory's encryption key; executed with `n8n execute` using the test-only Execute Workflow Trigger swap.
+
+| Check | Result |
+| --- | --- |
+| Form upload, media attachment, publish (both forms) | Both `factoryboy_breakdown` and `factoryboy_breakdown_correction` published with `assets.csv`, `reporters.csv`, and `categories.csv`; published attachments reported `exists: true`. PASS |
+| Breakdown submission + photo | Submission accepted; OData row had `__id = uuid:{instanceID}`, `__system.formVersion = 2026123101`, top-level `asset_code`/`occurred_at` (`2026-12-31T04:00:36Z`), nested `asset_group`, `__system.submissionDate`, and `attachmentsPresent: 1`. PASS |
+| OData `Accept` header | Without `Accept: application/json`, n8n's default multi-type `Accept` received Central `406` (`code 406.1`, allowed `application/json,json`); adding `Accept: application/json` returned `200`. Fixed in `factoryboy-odk-forwarding.json`; the mock Central had not enforced this. PASS after fix |
+| `$filter` on `__system/submissionDate` | `GET ...Submissions?$filter=__system/submissionDate ge <since>&$top=100` returned the one synthetic row. PASS |
+| First forwarding run | 1 submission extracted → QR lookup → ingest `applied`, `replayed: false`; ticket `4e9a6c32-7755-4ce6-a608-e89302aeede8` in `New`; timeline event `ticket.created` with `event_id = odk:uuid:e344fd5c-64c6-4ea0-bbd3-dc887bd04e81`, `source_form_version = 2026123101`. PASS |
+| Replay run | Same window returned `replayed: true`, `outcome: applied`, same ticket id; ticket count unchanged (no duplicate). PASS |
+| Correction form separation | Synthetic correction submission accepted on `factoryboy_breakdown_correction`; viewer OData on `factoryboy_breakdown` still returned exactly the one breakdown row and the correction form's OData returned only the correction row; a further forwarding run processed only the breakdown row (replay). PASS |
+| Pagination (`@odata.nextLink`/`$skiptoken`) | Not exercised live (single-row result); covered only by the mock Central test. **To verify** on the deployed version. |
+
 **Not done / To verify:**
 
-- Not run against a real ODK Central instance; live OData response shape, `__system.formVersion`, `asset_code`/`occurred_at` values, `@odata.nextLink`/`$skiptoken` behaviour, and `$filter` on `__system/submissionDate` are **To verify** on the deployed version. The expected OData shape (nested group objects, top-level calculated fields, `__system.formVersion`) was checked against central-backend source on 2026-12-31 and the local mock.
-- Not imported into a deployed n8n instance; UI import, credential selection, schedule activation, execution timezone, and error notifications are **To verify**. Node-level retry behaviour was configured but not triggered in the tests.
-- Real ODK Central web-user authentication, permissions, and role names are **To verify**.
-- `occurred_at` is passed through unchanged from Central; whether Central serializes it as strict RFC 3339 with an offset (required by the engine) is **To verify** on a real submission.
+- Not run against a deployed/production ODK Central version. The local Central test (2026-12-31) verified OData response shape (`__system.formVersion`, nested `asset_group`, top-level `asset_code`/`occurred_at`), strict RFC 3339 `occurred_at` (`...Z`), `$filter` on `__system/submissionDate`, Basic-auth web user with the built-in `viewer` role, form upload/publish with media, and correction-form separation for single-row results; `@odata.nextLink`/`$skiptoken` pagination, `$orderby` behaviour, multi-row `$filter` edges, and deployed-version differences remain **To verify**.
+- Not imported into a deployed n8n instance; local CLI import/execute was verified, but UI import, credential selection, schedule activation, execution timezone, and error notifications are **To verify**. Node-level retry behaviour was configured but not triggered in the tests.
+- Deployed ODK Central web-user authentication, permissions, and role names are **To verify**; the local Central built-in project `viewer` role was granted and Basic-auth OData read succeeded (2026-12-31).
+- `occurred_at` is passed through unchanged from Central; local Central serialized it as strict RFC 3339 UTC (`2026-12-31T04:00:36Z`) and the engine accepted it, while other timezone offsets and the deployed version remain **To verify**.
 - Reporter identity: the workflow uses one engine token actor with `operator_reporter`; mapping the form's reporter code to an engine actor is not built (**To verify**).
 - Dead-letter/quarantine handling, alerting, and correction ingestion are not built (**To verify**).
 - Environment-variable configuration (`N8N_BLOCK_ENV_ACCESS_IN_NODE=false`) is untested (**To verify**).
@@ -114,12 +133,12 @@ Local CLI notes from the 2026-12-31 test: `n8n import:credentials` fails with `N
 
 | Item | Status | What confirms it |
 | --- | --- | --- |
-| Deployed ODK Central OData response fields, dateTime serialization, pagination (`@odata.nextLink`, `$skiptoken`), `$filter` on `__system/submissionDate`, and `$orderby` behaviour. | To verify | Run the workflow against a test submission on the deployed Central version and inspect request/response. |
-| Central web-user Basic auth and built-in role granting `submission.read` (App Users not used for OData). | To verify | Central admin UI/source on the deployed version. |
-| n8n deployed-version import, credential selection, schedule activation, execution timezone, retry, and failure notification behaviour. | To verify | Import and run in the deployed n8n instance. |
-| `occurred_at` strict RFC 3339 offset compatibility between Central output and engine ingestion. | To verify | Inspect a real Central OData row and the ingest response. |
+| Deployed ODK Central OData response fields, dateTime serialization, pagination (`@odata.nextLink`, `$skiptoken`, and whether n8n applies the node-level `Accept: application/json` header to pagination follow-up requests), `$filter` on `__system/submissionDate`, and `$orderby` behaviour. | Partially verified locally (2026-12-31: local Central row shape, UTC `occurred_at` serialization, single-row `$filter`, and the `Accept: application/json` requirement on a single-page fetch); pagination including follow-up `Accept` header, `$orderby`, and deployed version To verify | Run the workflow against a test submission on the deployed Central version and inspect request/response. |
+| Central web-user Basic auth and built-in role granting `submission.read` (App Users not used for OData). | Verified locally (2026-12-31: built-in project `viewer` role + Basic-auth OData read on local Central); deployed version To verify | Central admin UI/source on the deployed version. |
+| n8n deployed-version import, credential selection, schedule activation, execution timezone, retry, and failure notification behaviour. | To verify (local CLI import/execute with n8n 3.7.7 verified 2026-12-31; deployed instance To verify) | Import and run in the deployed n8n instance. |
+| `occurred_at` strict RFC 3339 offset compatibility between Central output and engine ingestion. | Verified locally for UTC `Z` output on local Central (2026-12-31); other offsets and deployed version To verify | Inspect a real Central OData row and the ingest response. |
 | Reporter code → engine actor mapping and pilot identity handling. | To verify | Product/engineering decision and pilot auth design. |
 | Unknown-asset, stale-form-version/missing-field, and conflict triage (dead-letter/quarantine, alerting) and runbook finalization. | To verify | Operational procedure agreed before go-live; not built. |
 | Engine per-tenant rate limit (default 120 requests/minute) versus window size and backfills: two engine calls per submission, with replays re-processed every run. | To verify | Backfill/load check against the deployed engine configuration; confirm caps before pilot use. |
-| Correction-form exclusion and future correction ingestion/linking. | To verify | Confirm corrections never enter this form's OData endpoint on deployed Central; design correction workflow. |
+| Correction-form exclusion and future correction ingestion/linking. | Exclusion verified locally (2026-12-31: separate correction form published and submitted; breakdown OData returned only the breakdown row); correction ingestion/linking not built (To verify) | Confirm corrections never enter this form's OData endpoint on deployed Central; design correction workflow. |
 | Env-var configuration alternative for n8n (`N8N_BLOCK_ENV_ACCESS_IN_NODE=false`). | To verify | Test on the deployed n8n version. |
