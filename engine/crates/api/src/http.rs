@@ -15,25 +15,25 @@ use axum::{Json, Router};
 use factoryboy_core::ActorRole;
 use factoryboy_infra::{
     actor_factory_roles, actor_memberships, assign_membership, authenticate_bearer_token,
-    bootstrap_admin, constant_time_eq, create_actor, factory_exists, remove_membership,
-    revoke_actor_tokens, rotate_actor_token, ApiError, AssetRecord, AuthenticatedActor,
-    CommandResponse, EngineStore, EscalationSettingsRecord, FactoryRecord, HolidayRecord,
-    NotificationOutboxRecord, NotificationRecipientRecord, OwnerSummaryScheduleRecord,
-    RateLimitDecision, ReportSummaryRecord, TenantRecord, TicketSnapshot, TimelineResponse,
-    BusinessHourEntry,
+    bootstrap_admin, constant_time_eq, create_actor, factory_exists, is_ingest_service_actor,
+    remove_membership, revoke_actor_tokens, rotate_actor_token, set_ingest_service_actor, ApiError,
+    AssetRecord, AuthenticatedActor, BusinessHourEntry, CommandResponse, EngineStore,
+    EscalationSettingsRecord, FactoryRecord, HolidayRecord, NotificationOutboxRecord,
+    NotificationRecipientRecord, OwnerSummaryScheduleRecord, RateLimitDecision,
+    ReportSummaryRecord, TenantRecord, TicketSnapshot, TimelineResponse,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use crate::dto::{
-    encode_cursor, parse_holiday_date, resolve_lifecycle_role, AddHolidayBody, AssetByQrParams,
-    BootstrapBody, ClaimNotificationsBody, CompletePmItemBody, CreateActorBody, CreateAssetBody,
-    CreateFactoryBody, CreateNotificationRecipientBody, CreatePmItemBody, CreateTenantBody,
-    CreateTicketBody, DispatchOutcomeBody, ListAssetsParams, ListFactoriesParams,
+    encode_cursor, parse_holiday_date, parse_odk_reporter, resolve_lifecycle_role, AddHolidayBody,
+    AssetByQrParams, BootstrapBody, ClaimNotificationsBody, CompletePmItemBody, CreateActorBody,
+    CreateAssetBody, CreateFactoryBody, CreateNotificationRecipientBody, CreatePmItemBody,
+    CreateTenantBody, CreateTicketBody, DispatchOutcomeBody, ListAssetsParams, ListFactoriesParams,
     ListNotificationsParams, ListOwnerSummaryDeliveriesParams, ListPmItemsParams,
     ListTenantsParams, ListTicketsParams, MembershipBody, OdkSubmissionIngestBody,
-    ReportSummaryParams, ReplaceBusinessHoursBody, TransitionBody, UpdateAssetQrBody,
+    ReplaceBusinessHoursBody, ReportSummaryParams, TransitionBody, UpdateAssetQrBody,
     UpsertEscalationSettingsBody, UpsertOwnerSummaryScheduleBody,
 };
 
@@ -58,7 +58,8 @@ impl From<ApiError> for HttpError {
 
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
-        let status = StatusCode::from_u16(self.0.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let status =
+            StatusCode::from_u16(self.0.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         (status, Json(self.0.to_json())).into_response()
     }
 }
@@ -164,7 +165,8 @@ impl FromRequestParts<AppState> for AuthActor {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = parse_bearer(&parts.headers).ok_or_else(|| HttpError(ApiError::unauthenticated()))?;
+        let token =
+            parse_bearer(&parts.headers).ok_or_else(|| HttpError(ApiError::unauthenticated()))?;
         let actor = authenticate_bearer_token(&state.store.pg_pool(), token)
             .await?
             .ok_or_else(|| HttpError(ApiError::unauthenticated()))?;
@@ -248,6 +250,55 @@ async fn readyz(State(state): State<AppState>) -> Response {
     (http_status, Json(body)).into_response()
 }
 
+/// Static HTML shell for the lifecycle action page. The page itself holds the
+/// bearer token only in sessionStorage and calls the authenticated API.
+const ACTION_PAGE_HTML: &str = include_str!("action.html");
+
+async fn action_page() -> Response {
+    let mut response = Response::new(axum::body::Body::from(ACTION_PAGE_HTML));
+    *response.status_mut() = StatusCode::OK;
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+    );
+    response
+}
+
+/// Returns the authenticated caller's own identity and memberships only.
+async fn me(
+    State(state): State<AppState>,
+    AuthActor(actor): AuthActor,
+) -> Result<Json<Value>, HttpError> {
+    let memberships = actor_memberships(&state.store.pg_pool(), &actor.actor_id).await?;
+    let is_ingest_service =
+        is_ingest_service_actor(&state.store.pg_pool(), &actor.actor_id).await?;
+    Ok(Json(json!({
+        "actor_id": actor.actor_id,
+        "is_admin": actor.is_admin,
+        "is_ingest_service": is_ingest_service,
+        "memberships": memberships
+    })))
+}
+
 async fn bootstrap(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -266,7 +317,8 @@ async fn bootstrap(
         return Err(HttpError(ApiError::unauthenticated()));
     }
     let (actor_id, display_name) = body.into_parts()?;
-    let issued = bootstrap_admin(&state.store.pg_pool(), &actor_id, display_name.as_deref()).await?;
+    let issued =
+        bootstrap_admin(&state.store.pg_pool(), &actor_id, display_name.as_deref()).await?;
     Ok((
         StatusCode::OK,
         Json(json!({ "actor": issued.actor, "token": issued.token })),
@@ -280,8 +332,13 @@ async fn create_actor_handler(
 ) -> Result<(StatusCode, Json<Value>), HttpError> {
     require_admin(&actor)?;
     let (actor_id, display_name, is_admin) = body.into_parts()?;
-    let issued =
-        create_actor(&state.store.pg_pool(), &actor_id, display_name.as_deref(), is_admin).await?;
+    let issued = create_actor(
+        &state.store.pg_pool(),
+        &actor_id,
+        display_name.as_deref(),
+        is_admin,
+    )
+    .await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({ "actor": issued.actor, "token": issued.token })),
@@ -305,7 +362,9 @@ async fn revoke_tokens_handler(
 ) -> Result<Json<Value>, HttpError> {
     require_admin(&actor)?;
     let revoked = revoke_actor_tokens(&state.store.pg_pool(), &actor_id).await?;
-    Ok(Json(json!({ "actor_id": actor_id, "revoked_tokens": revoked })))
+    Ok(Json(
+        json!({ "actor_id": actor_id, "revoked_tokens": revoked }),
+    ))
 }
 
 async fn list_memberships_handler(
@@ -315,7 +374,39 @@ async fn list_memberships_handler(
 ) -> Result<Json<Value>, HttpError> {
     require_admin(&actor)?;
     let memberships = actor_memberships(&state.store.pg_pool(), &actor_id).await?;
-    Ok(Json(json!({ "actor_id": actor_id, "memberships": memberships })))
+    Ok(Json(
+        json!({ "actor_id": actor_id, "memberships": memberships }),
+    ))
+}
+
+async fn set_ingest_service_handler(
+    state: &AppState,
+    actor: &AuthActor,
+    actor_id: &str,
+    enabled: bool,
+) -> Result<Json<Value>, HttpError> {
+    require_admin(actor)?;
+    set_ingest_service_actor(&state.store.pg_pool(), actor_id, enabled).await?;
+    Ok(Json(json!({
+        "actor_id": actor_id,
+        "is_ingest_service": enabled
+    })))
+}
+
+async fn enable_ingest_service_handler(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath(actor_id): ApiPath<String>,
+) -> Result<Json<Value>, HttpError> {
+    set_ingest_service_handler(&state, &actor, &actor_id, true).await
+}
+
+async fn disable_ingest_service_handler(
+    State(state): State<AppState>,
+    actor: AuthActor,
+    ApiPath(actor_id): ApiPath<String>,
+) -> Result<Json<Value>, HttpError> {
+    set_ingest_service_handler(&state, &actor, &actor_id, false).await
 }
 
 async fn assign_membership_handler(
@@ -353,8 +444,14 @@ async fn remove_membership_handler(
             )))
         }
     };
-    let removed =
-        remove_membership(&state.store.pg_pool(), tenant_id, factory_id, &actor_id, role).await?;
+    let removed = remove_membership(
+        &state.store.pg_pool(),
+        tenant_id,
+        factory_id,
+        &actor_id,
+        role,
+    )
+    .await?;
     if !removed {
         return Err(HttpError(ApiError::not_found("membership not found")));
     }
@@ -481,7 +578,10 @@ async fn get_asset(
         return Err(HttpError(ApiError::not_found("factory not found")));
     }
     require_scope_reader(&state, &actor, tenant_id, factory_id).await?;
-    let record = state.store.get_asset(tenant_id, factory_id, asset_id).await?;
+    let record = state
+        .store
+        .get_asset(tenant_id, factory_id, asset_id)
+        .await?;
     Ok(Json(record))
 }
 
@@ -905,7 +1005,27 @@ async fn ingest_odk_submission(
         &actor.actor_id,
         &roles,
     )?;
-    let cmd = body.into_command(tenant_id, factory_id, actor.actor_id, role)?;
+    let reporter = parse_odk_reporter(body.reporter.as_deref())?;
+    let (attributed_actor, attributed_role) = match reporter {
+        None => (actor.actor_id.clone(), role),
+        Some(code) if code == actor.actor_id => (code, role),
+        Some(code) => {
+            if !is_ingest_service_actor(&state.store.pg_pool(), &actor.actor_id).await? {
+                return Err(HttpError(ApiError::forbidden_simple(
+                    "only an ingest-service actor may attribute a submission to a different reporter",
+                )));
+            }
+            let reporter_roles =
+                actor_factory_roles(&state.store.pg_pool(), &code, tenant_id, factory_id).await?;
+            if !reporter_roles.contains(&ActorRole::OperatorReporter) {
+                return Err(HttpError(ApiError::invalid_request(
+                    "reporter must be an actor holding operator_reporter in this factory",
+                )));
+            }
+            (code, ActorRole::OperatorReporter)
+        }
+    };
+    let cmd = body.into_command(tenant_id, factory_id, attributed_actor, attributed_role)?;
     let response = state.store.create_ticket(cmd).await?;
     Ok(command_response_to_http(response))
 }
@@ -1038,8 +1158,8 @@ async fn rate_limit_middleware(
                 retry_after_seconds,
             } => {
                 let error = ApiError::rate_limited(retry_after_seconds);
-                let status = StatusCode::from_u16(error.status)
-                    .unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+                let status =
+                    StatusCode::from_u16(error.status).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
                 let mut response = (status, Json(error.to_json())).into_response();
                 if let Ok(value) = HeaderValue::from_str(&retry_after_seconds.to_string()) {
                     response
@@ -1073,10 +1193,16 @@ pub fn build_router(state: AppState) -> Router {
     let router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
+        .route("/action", get(action_page))
+        .route("/v1/me", get(me))
         .route("/v1/auth/bootstrap", post(bootstrap))
         .route("/v1/actors", post(create_actor_handler))
         .route("/v1/actors/{actor_id}/tokens/rotate", post(rotate_token_handler))
         .route("/v1/actors/{actor_id}/tokens/revoke", post(revoke_tokens_handler))
+        .route(
+            "/v1/actors/{actor_id}/ingest-service",
+            post(enable_ingest_service_handler).delete(disable_ingest_service_handler),
+        )
         .route(
             "/v1/actors/{actor_id}/memberships",
             get(list_memberships_handler),
@@ -1192,9 +1318,6 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state.clone());
 
     router
-        .layer(middleware::from_fn_with_state(
-            state,
-            rate_limit_middleware,
-        ))
+        .layer(middleware::from_fn_with_state(state, rate_limit_middleware))
         .layer(middleware::from_fn(log_requests))
 }

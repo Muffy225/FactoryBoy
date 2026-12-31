@@ -17,8 +17,9 @@ mod timefmt;
 pub use auth_store::{
     actor_factory_roles, actor_memberships, assign_membership, authenticate_bearer_token,
     bootstrap_admin, constant_time_eq, create_actor, generate_token, hash_token,
-    factory_exists, remove_membership, revoke_actor_tokens, rotate_actor_token, ActorRecord,
-    ActorTokenRecord, AuthenticatedActor, MembershipRecord,
+    factory_exists, is_ingest_service_actor, remove_membership, revoke_actor_tokens,
+    rotate_actor_token, set_ingest_service_actor, ActorRecord, ActorTokenRecord,
+    AuthenticatedActor, MembershipRecord,
 };
 pub use db::{connect as connect_postgres, run_migrations};
 pub use error::{

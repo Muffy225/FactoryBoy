@@ -16,27 +16,46 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use config::{Config, DEFAULT_HTTP_ADDR};
+use config::{Config, DeploymentEnv, DEFAULT_HTTP_ADDR};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("healthcheck") {
-        return run_healthcheck();
+    match args.first().map(String::as_str) {
+        Some("healthcheck") => return run_healthcheck(),
+        Some("create-admin") => {
+            if args.len() != 2 {
+                eprintln!("usage: factoryboy-api create-admin <actor_id>");
+                return ExitCode::from(2);
+            }
+            let actor_id = match dto::parse_actor_id(&args[1]) {
+                Ok(actor_id) => actor_id,
+                Err(err) => {
+                    eprintln!("create-admin failed: {}", err.message);
+                    return ExitCode::from(2);
+                }
+            };
+            let runtime = match build_runtime() {
+                Ok(runtime) => runtime,
+                Err(code) => return code,
+            };
+            return match runtime.block_on(run_create_admin(&actor_id)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("factoryboy-api failed: {message}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        _ => {}
     }
     if !args.is_empty() {
-        eprintln!("usage: factoryboy-api [healthcheck]");
+        eprintln!("usage: factoryboy-api [healthcheck | create-admin <actor_id>]");
         return ExitCode::from(2);
     }
 
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match build_runtime() {
         Ok(runtime) => runtime,
-        Err(err) => {
-            eprintln!("factoryboy-api failed to start runtime: {err}");
-            return ExitCode::FAILURE;
-        }
+        Err(code) => return code,
     };
     match runtime.block_on(run_server()) {
         Ok(()) => ExitCode::SUCCESS,
@@ -45,6 +64,34 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn build_runtime() -> Result<tokio::runtime::Runtime, ExitCode> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| {
+            eprintln!("factoryboy-api failed to start runtime: {err}");
+            ExitCode::FAILURE
+        })
+}
+
+/// Production first-admin provisioning: ensures `actor_id` exists as a
+/// platform admin, revokes its previous tokens, issues a fresh token, and
+/// prints `{"actor":...,"token":...}` once to stdout. Uses only PostgreSQL;
+/// Redis and MongoDB are not required.
+async fn run_create_admin(actor_id: &str) -> Result<(), String> {
+    let config = Config::from_env()?;
+    let pg = factoryboy_infra::connect_postgres(&config.database_url)
+        .await
+        .map_err(|err| format!("failed to connect to PostgreSQL: {err}"))?;
+    factoryboy_infra::run_migrations(&pg).await?;
+    let issued = factoryboy_infra::bootstrap_admin(&pg, actor_id, None)
+        .await
+        .map_err(|err| format!("failed to provision admin actor: {err}"))?;
+    let body = serde_json::json!({ "actor": issued.actor, "token": issued.token });
+    println!("{body}");
+    Ok(())
 }
 
 fn init_tracing() {
@@ -60,13 +107,22 @@ async fn run_server() -> Result<(), String> {
     let config = Config::from_env()?;
     init_tracing();
 
-    tracing::warn!(
-        "prototype mode: local bearer-token auth on synthetic data only, do not expose publicly"
-    );
-    if config.bootstrap_token.is_some() {
-        tracing::warn!(
-            "FB_BOOTSTRAP_TOKEN is set: the bootstrap admin endpoint is enabled (local dev only)"
-        );
+    match config.deployment_env {
+        DeploymentEnv::Development => {
+            tracing::warn!(
+                "prototype mode: local bearer-token auth on synthetic data only, do not expose publicly"
+            );
+            if config.bootstrap_token.is_some() {
+                tracing::warn!(
+                    "FB_BOOTSTRAP_TOKEN is set: the bootstrap admin endpoint is enabled (local dev only)"
+                );
+            }
+        }
+        DeploymentEnv::Production => {
+            tracing::warn!(
+                "production mode: the bootstrap admin endpoint is disabled; TLS and access restriction are expected at the reverse proxy"
+            );
+        }
     }
 
     let pg = factoryboy_infra::connect_postgres(&config.database_url)
@@ -81,9 +137,10 @@ async fn run_server() -> Result<(), String> {
     )
     .map_err(|_| "invalid REDIS_URL configuration".to_string())?;
 
-    let mongo = factoryboy_infra::MongoStore::connect(&config.mongodb_uri, &config.mongodb_database)
-        .await
-        .map_err(|_| "invalid MONGODB_URI or MongoDB client options".to_string())?;
+    let mongo =
+        factoryboy_infra::MongoStore::connect(&config.mongodb_uri, &config.mongodb_database)
+            .await
+            .map_err(|_| "invalid MONGODB_URI or MongoDB client options".to_string())?;
 
     let store = factoryboy_infra::EngineStore::new(pg.clone(), redis, mongo.clone());
 
@@ -179,9 +236,7 @@ fn run_healthcheck() -> ExitCode {
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
-    let request = format!(
-        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    );
+    let request = format!("GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     if stream.write_all(request.as_bytes()).is_err() {
         eprintln!("healthcheck failed: could not send request");
         return ExitCode::FAILURE;
@@ -194,8 +249,7 @@ fn run_healthcheck() -> ExitCode {
             Ok(0) => break,
             Ok(read) => {
                 response.extend_from_slice(&buffer[..read]);
-                if response.len() >= 8192
-                    || response.windows(4).any(|window| window == b"\r\n\r\n")
+                if response.len() >= 8192 || response.windows(4).any(|window| window == b"\r\n\r\n")
                 {
                     break;
                 }

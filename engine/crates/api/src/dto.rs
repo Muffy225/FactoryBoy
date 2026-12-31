@@ -7,7 +7,7 @@
 use chrono::{DateTime, NaiveDate, Utc};
 use factoryboy_core::{ActorRole, EventType, ReopenReason, TicketStatus};
 use factoryboy_infra::{
-    ApiError, AddHolidayCommand, BusinessHourEntry, CompletePmItemCommand, CreateAssetCommand,
+    AddHolidayCommand, ApiError, BusinessHourEntry, CompletePmItemCommand, CreateAssetCommand,
     CreateFactoryCommand, CreateNotificationRecipientCommand, CreatePmItemCommand,
     CreateTenantCommand, CreateTicketCommand, ListAssetsQuery, ListCursor, ListFactoriesQuery,
     ListNotificationsQuery, ListOwnerSummaryDeliveriesQuery, ListPmItemsQuery, ListTenantsQuery,
@@ -37,10 +37,7 @@ fn trim_non_empty(raw: &str, field: &str, max_chars: usize) -> Result<String, Ap
     Ok(trimmed.to_string())
 }
 
-fn optional_source_ref(
-    raw: Option<String>,
-    field: &str,
-) -> Result<Option<String>, ApiError> {
+fn optional_source_ref(raw: Option<String>, field: &str) -> Result<Option<String>, ApiError> {
     match raw {
         None => Ok(None),
         Some(value) => {
@@ -87,7 +84,9 @@ fn parse_event_id(raw: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
-fn parse_actor_id(raw: &str) -> Result<String, ApiError> {
+/// Validates an actor ID: trimmed, 1..=200 non-whitespace characters without
+/// control characters. Shared by the HTTP API and the `create-admin` CLI.
+pub fn parse_actor_id(raw: &str) -> Result<String, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > MAX_NAME_CHARS
@@ -446,12 +445,9 @@ pub fn encode_cursor(cursor: &ListCursor) -> String {
 fn parse_cursor(raw: &str) -> Result<ListCursor, ApiError> {
     let invalid = || ApiError::invalid_request("cursor is invalid");
     let mut parts = raw.split('.');
-    let (Some(version), Some(micros), Some(id), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) else {
+    let (Some(version), Some(micros), Some(id), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return Err(invalid());
     };
     if version != "v1" {
@@ -549,9 +545,7 @@ impl AssetByQrParams {
     /// Validates the QR code query parameter.
     pub fn into_qr_code(self) -> Result<String, ApiError> {
         let raw = self.qr_code.ok_or_else(|| {
-            ApiError::invalid_request(
-                "qr_code must be 1..=200 characters after trimming",
-            )
+            ApiError::invalid_request("qr_code must be 1..=200 characters after trimming")
         })?;
         trim_non_empty(&raw, "qr_code", MAX_NAME_CHARS)
     }
@@ -804,9 +798,8 @@ impl AddHolidayBody {
 
 /// Parses a strict `YYYY-MM-DD` factory-local date.
 pub fn parse_holiday_date(raw: &str) -> Result<NaiveDate, ApiError> {
-    NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d").map_err(|_| {
-        ApiError::invalid_request("holiday_date must be a valid YYYY-MM-DD date")
-    })
+    NaiveDate::parse_from_str(raw.trim(), "%Y-%m-%d")
+        .map_err(|_| ApiError::invalid_request("holiday_date must be a valid YYYY-MM-DD date"))
 }
 
 /// Default number of rows leased per claim call.
@@ -841,11 +834,7 @@ impl ClaimNotificationsBody {
         let limit = match self.limit {
             None => DEFAULT_CLAIM_LIMIT,
             Some(value) if (MIN_CLAIM_LIMIT..=MAX_CLAIM_LIMIT).contains(&value) => value,
-            Some(_) => {
-                return Err(ApiError::invalid_request(
-                    "limit must be between 1 and 100",
-                ))
-            }
+            Some(_) => return Err(ApiError::invalid_request("limit must be between 1 and 100")),
         };
         let lease_seconds = match self.lease_seconds {
             None => DEFAULT_LEASE_SECONDS,
@@ -913,11 +902,7 @@ impl DispatchOutcomeBody {
 }
 
 /// Trims an optional free-text field that may legitimately be empty.
-fn trim_optional(
-    raw: &Option<String>,
-    field: &str,
-    max_chars: usize,
-) -> Result<String, ApiError> {
+fn trim_optional(raw: &Option<String>, field: &str, max_chars: usize) -> Result<String, ApiError> {
     match raw {
         None => Ok(String::new()),
         Some(value) => {
@@ -940,9 +925,8 @@ fn parse_iso_date(raw: &str, field: &str) -> Result<NaiveDate, ApiError> {
             "{field} must be a strict YYYY-MM-DD date"
         )));
     }
-    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| {
-        ApiError::invalid_request(format!("{field} must be a strict YYYY-MM-DD date"))
-    })
+    NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        .map_err(|_| ApiError::invalid_request(format!("{field} must be a strict YYYY-MM-DD date")))
 }
 
 fn trim_person_ref(raw: &str, field: &str) -> Result<String, ApiError> {
@@ -1319,10 +1303,12 @@ pub struct MembershipBody {
 impl MembershipBody {
     /// Validates actor ID and workflow role.
     pub fn into_parts(self) -> Result<(String, ActorRole), ApiError> {
-        Ok((parse_actor_id(&self.actor_id)?, parse_actor_role(&self.role)?))
+        Ok((
+            parse_actor_id(&self.actor_id)?,
+            parse_actor_role(&self.role)?,
+        ))
     }
 }
-
 
 /// Maximum accepted ODK submission reference length. The derived event ID is
 /// `odk:{submission_id}`, so the submission ID is capped at 196 characters to
@@ -1334,8 +1320,7 @@ fn parse_odk_submission_id(raw: &str) -> Result<String, ApiError> {
     let valid_chars = trimmed
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'));
-    if trimmed.is_empty() || trimmed.chars().count() > MAX_ODK_SUBMISSION_ID_CHARS || !valid_chars
-    {
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_ODK_SUBMISSION_ID_CHARS || !valid_chars {
         return Err(ApiError::invalid_request(
             "submission_id must be 1..=196 characters of [A-Za-z0-9._:-]",
         ));
@@ -1354,6 +1339,28 @@ fn parse_form_version(raw: &str) -> Result<String, ApiError> {
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Validates the optional ODK `reporter` code. A missing or blank value is
+/// `None`; otherwise the code must be 1..=200 non-whitespace characters
+/// without control characters (the same rules as an actor ID).
+pub fn parse_odk_reporter(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_NAME_CHARS
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return Err(ApiError::invalid_request(
+            "reporter must be 1..=200 non-whitespace characters without control characters",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 /// `POST .../ingest/odk/submissions` body.
@@ -1379,6 +1386,11 @@ pub struct OdkSubmissionIngestBody {
     /// Optional role selector; must be a role the actor holds in the factory.
     #[serde(default)]
     pub actor_role: Option<String>,
+    /// Optional ODK `reporter` code mapped to an engine actor ID. Only an
+    /// actor flagged as an ingest service may attribute the ticket to a
+    /// different reporter actor.
+    #[serde(default)]
+    pub reporter: Option<String>,
 }
 
 impl OdkSubmissionIngestBody {

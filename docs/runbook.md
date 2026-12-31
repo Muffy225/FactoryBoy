@@ -68,7 +68,15 @@ The support/onboarding lead performs these during the pilot; record date, checke
 
 ## Credential rotation
 
-**Current implementation note (local prototype only):** the local synthetic-data engine slice has prototype bearer tokens managed by the Rust admin API (`/v1/actors/.../tokens/rotate` and `revoke`; only SHA-256 hashes stored) plus an optional local `FB_BOOTSTRAP_TOKEN` for admin bootstrap. These are localhost-only controls, not a production credential process; production identity, token lifecycle, and secret-manager procedures remain **To verify** before any real deployment.
+**Current implementation note (local prototype only):** the local synthetic-data engine slice has prototype bearer tokens managed by the Rust admin API (`POST /v1/actors` issues an actor + one-time token; `POST /v1/actors/{actor_id}/tokens/rotate` revokes and reissues; `POST .../tokens/revoke` revokes; only SHA-256 hashes stored), per-factory role memberships, and an optional local `FB_BOOTSTRAP_TOKEN` for admin bootstrap. `FB_ENV=production` makes the API refuse to start if `FB_BOOTSTRAP_TOKEN` is set and always disables the bootstrap endpoint; in production, provision the first platform admin with the operator-run `factoryboy-api create-admin <actor_id>` CLI against PostgreSQL (prints `{"actor":...,"token":...}` once; no Redis/MongoDB required). The `/action` pilot page keeps its bearer token only in the browser tab's `sessionStorage`; use it only over HTTPS in production, and press **Sign out** on shared devices. TLS termination at a reverse proxy, secret-manager wiring, and production identity/SSO/MFA remain **To verify** before any real deployment.
+
+**Per-actor pilot provisioning sequence (endpoints verified locally 2026-12-31):**
+
+1. Platform admin creates the actor and captures the one-time token: `POST /v1/actors` with `{"actor_id":"<factory-prefixed id>","display_name":"..."}`; store the token in the approved secret store, never in Git.
+2. Grant the factory role: `POST /v1/tenants/{tenant_id}/factories/{factory_id}/memberships` with `{"actor_id":"...","role":"operator_reporter"|"supervisor_technician"|"owner_manager"}`.
+3. For ODK reporters, make `reporters.csv` `code` equal the reporter's globally unique `actor_id` (ADR 0005). For the n8n forwarding actor, grant `operator_reporter` membership and enable ingest service: `POST /v1/actors/{actor_id}/ingest-service` (platform admin; `DELETE` removes it). Without the flag, a `reporter` different from the token actor is rejected with `403`.
+4. Confirm the actor's own view with `GET /v1/me`; rotate or revoke with steps below on team change or suspected exposure.
+5. Run `docker compose run --rm --no-deps api create-admin <actor_id>` only when a fresh production database has no admin; it rotates that actor's tokens and prints a new token once.
 
 **Triggers:** scheduled rotation (cadence agreed at setup), team member change, suspected exposure, lost device, vendor requirement, or pilot exit.
 

@@ -318,8 +318,58 @@ pub fn constant_time_eq(left: &str, right: &str) -> bool {
     diff == 0
 }
 
+/// Returns true when the actor is explicitly flagged as an ingest service
+/// (allowed to attribute an ODK submission to a different reporter actor).
+pub async fn is_ingest_service_actor(pg: &PgPool, actor_id: &str) -> Result<bool, ApiError> {
+    let row =
+        sqlx::query_scalar::<_, i32>("SELECT 1 FROM ingest_service_actors WHERE actor_id = $1")
+            .bind(actor_id)
+            .fetch_optional(pg)
+            .await
+            .map_err(|err| map_sqlx_error("check ingest service actor", err))?;
+    Ok(row.is_some())
+}
+
+/// Enables or disables the ingest-service flag for an actor; idempotent.
+/// Returns 404 `not_found` when the actor does not exist.
+pub async fn set_ingest_service_actor(
+    pg: &PgPool,
+    actor_id: &str,
+    enabled: bool,
+) -> Result<(), ApiError> {
+    let exists = sqlx::query_scalar::<_, i32>("SELECT 1 FROM actors WHERE actor_id = $1")
+        .bind(actor_id)
+        .fetch_optional(pg)
+        .await
+        .map_err(|err| map_sqlx_error("check actor", err))?;
+    if exists.is_none() {
+        return Err(ApiError::not_found("actor not found"));
+    }
+    if enabled {
+        sqlx::query(
+            "INSERT INTO ingest_service_actors (actor_id, created_at) VALUES ($1, $2) \
+             ON CONFLICT (actor_id) DO NOTHING",
+        )
+        .bind(actor_id)
+        .bind(Utc::now())
+        .execute(pg)
+        .await
+        .map_err(|err| map_sqlx_error("enable ingest service actor", err))?;
+    } else {
+        sqlx::query("DELETE FROM ingest_service_actors WHERE actor_id = $1")
+            .bind(actor_id)
+            .execute(pg)
+            .await
+            .map_err(|err| map_sqlx_error("disable ingest service actor", err))?;
+    }
+    Ok(())
+}
+
 /// Lists all role memberships for an actor.
-pub async fn actor_memberships(pg: &PgPool, actor_id: &str) -> Result<Vec<MembershipRecord>, ApiError> {
+pub async fn actor_memberships(
+    pg: &PgPool,
+    actor_id: &str,
+) -> Result<Vec<MembershipRecord>, ApiError> {
     let rows = sqlx::query_as::<_, MembershipRow>(
         "SELECT actor_id, tenant_id, factory_id, role, created_at \
          FROM factory_memberships WHERE actor_id = $1 \
@@ -338,14 +388,13 @@ pub async fn factory_exists(
     tenant_id: Uuid,
     factory_id: Uuid,
 ) -> Result<bool, ApiError> {
-    let row = sqlx::query_scalar::<_, i32>(
-        "SELECT 1 FROM factories WHERE tenant_id = $1 AND id = $2",
-    )
-    .bind(tenant_id)
-    .bind(factory_id)
-    .fetch_optional(pg)
-    .await
-    .map_err(|err| map_sqlx_error("check factory scope", err))?;
+    let row =
+        sqlx::query_scalar::<_, i32>("SELECT 1 FROM factories WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id)
+            .bind(factory_id)
+            .fetch_optional(pg)
+            .await
+            .map_err(|err| map_sqlx_error("check factory scope", err))?;
     Ok(row.is_some())
 }
 
@@ -386,14 +435,13 @@ pub async fn assign_membership(
     if actor_exists.is_none() {
         return Err(ApiError::not_found("actor not found"));
     }
-    let factory_exists = sqlx::query_scalar::<_, i32>(
-        "SELECT 1 FROM factories WHERE tenant_id = $1 AND id = $2",
-    )
-    .bind(tenant_id)
-    .bind(factory_id)
-    .fetch_optional(pg)
-    .await
-    .map_err(|err| map_sqlx_error("check factory", err))?;
+    let factory_exists =
+        sqlx::query_scalar::<_, i32>("SELECT 1 FROM factories WHERE tenant_id = $1 AND id = $2")
+            .bind(tenant_id)
+            .bind(factory_id)
+            .fetch_optional(pg)
+            .await
+            .map_err(|err| map_sqlx_error("check factory", err))?;
     if factory_exists.is_none() {
         return Err(ApiError::not_found("factory not found"));
     }

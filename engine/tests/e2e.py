@@ -252,10 +252,40 @@ def compose(*args: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
     )
 
 
+_CONTAINER_IDS = {}
+
+
+def _service_container(service: str) -> str:
+    container_id = _CONTAINER_IDS.get(service)
+    if container_id:
+        return container_id
+    proc = compose("ps", "-q", service)
+    stdout = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not stdout:
+        raise RuntimeError(
+            f"could not resolve container id for service {service}: {proc.stderr.strip()}"
+        )
+    container_id = stdout.splitlines()[0].strip()
+    _CONTAINER_IDS[service] = container_id
+    return container_id
+
+
+def _docker_exec(service: str, *args: str, timeout: float = 120.0) -> subprocess.CompletedProcess:
+    # Call docker exec with the cached container id instead of `docker compose
+    # exec` so the many psql/mongosh checks do not pay compose CLI startup each
+    # time (e2e has a time-sensitive summary window later in the suite).
+    return subprocess.run(
+        ["docker", "exec", "-i", _service_container(service), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
 def psql(sql: str) -> str:
-    proc = compose(
-        "exec",
-        "-T",
+    proc = _docker_exec(
         "postgres",
         "psql",
         "-U",
@@ -275,9 +305,7 @@ def psql(sql: str) -> str:
 
 
 def psql_expect_error(sql: str) -> subprocess.CompletedProcess:
-    return compose(
-        "exec",
-        "-T",
+    return _docker_exec(
         "postgres",
         "psql",
         "-U",
@@ -295,9 +323,7 @@ def psql_expect_error(sql: str) -> subprocess.CompletedProcess:
 
 def mongo_json(js_body: str):
     script = f"print(JSON.stringify((() => {{ {js_body} }})()))"
-    proc = compose(
-        "exec",
-        "-T",
+    proc = _docker_exec(
         "mongo",
         "mongosh",
         "--quiet",
@@ -7462,6 +7488,794 @@ def run_suite() -> None:
     CHECKS.eq(resp.status, 200, "T22 ingested ticket readable via ticket API")
     CHECKS.eq(resp.json["id"], ticket1, "T22 read ticket id matches")
     CHECKS.eq(resp.json["status"], "New", "T22 read ticket remains New")
+
+
+    # ------------------------------------------------------------------ 23
+    section("23. Production-mode gating and lifecycle action interface")
+
+    admin_token = bootstrap_admin()
+
+    def compact_applied(resp, status, label):
+        CHECKS.eq(resp.status, status, f"{label}: HTTP status")
+        body = resp.json
+        CHECKS.ok(isinstance(body, dict), f"{label}: JSON object body")
+        CHECKS.eq(body.get("outcome"), "applied", f"{label}: outcome")
+        CHECKS.eq(body.get("replayed"), False, f"{label}: replayed flag")
+        snapshot = body.get("ticket") if isinstance(body, dict) else None
+        CHECKS.ok(isinstance(snapshot, dict), f"{label}: ticket snapshot present")
+        return body
+
+    def prod_send(method, path, payload=None, headers=None, timeout=5.0):
+        hdrs = dict(headers or {})
+        data = None
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(
+            "http://127.0.0.1:8081" + path, data=data, headers=hdrs, method=method
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                out = {key.lower(): value for key, value in resp.headers.items()}
+                return HttpResponse(resp.status, out, resp.read())
+        except urllib.error.HTTPError as exc:
+            out = {key.lower(): value for key, value in exc.headers.items()}
+            return HttpResponse(exc.code, out, exc.read())
+        except Exception as exc:
+            return HttpResponse(0, {}, str(exc).encode("utf-8"))
+
+    def docker_force_rm(name):
+        subprocess.run(
+            ["docker", "rm", "-f", name],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60.0,
+        )
+
+    # --- Production mode fails closed when FB_BOOTSTRAP_TOKEN is set ---
+    prod_secret = "prod-gate-" + uuid.uuid4().hex
+    proc = compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "-e",
+        "FB_ENV=production",
+        "-e",
+        f"FB_BOOTSTRAP_TOKEN={prod_secret}",
+        "api",
+        timeout=120.0,
+    )
+    prod_output = (proc.stdout or "") + (proc.stderr or "")
+    CHECKS.ok(
+        proc.returncode != 0,
+        f"T23 production mode with bootstrap token exits non-zero "
+        f"(rc={proc.returncode}): {prod_output[-400:]}",
+    )
+    CHECKS.ok(
+        "FB_BOOTSTRAP_TOKEN" in prod_output,
+        f"T23 production mode refusal mentions FB_BOOTSTRAP_TOKEN: {prod_output[-400:]}",
+    )
+
+    # --- Production mode with an empty bootstrap token serves hardened API ---
+    # The transient container's workers tick once at startup (1-hour poll
+    # intervals), then sleep. Any work they touch is safe alongside the main
+    # stack's workers: projection claims rows with FOR UPDATE SKIP LOCKED,
+    # escalation locks ticket/cycle rows FOR UPDATE and inserts events with
+    # ON CONFLICT DO NOTHING, owner-summary locks the schedule row FOR UPDATE,
+    # and migrations are serialized by a session advisory lock (verified from
+    # infra code: projection.rs, escalation.rs, owner_summary.rs, db.rs).
+    prod_name = f"factoryboy-prodgate-{rid}"
+    prod_tail = (
+        "-d",
+        "--no-deps",
+        "--name",
+        prod_name,
+        "--publish",
+        "127.0.0.1:8081:8081",
+        "-e",
+        "FB_ENV=production",
+        "-e",
+        "FB_BOOTSTRAP_TOKEN=",
+        "-e",
+        "FB_HTTP_ADDR=0.0.0.0:8081",
+        "-e",
+        "FB_PROJECTION_POLL_MS=3600000",
+        "-e",
+        "FB_ESCALATION_POLL_MS=3600000",
+        "-e",
+        "FB_SUMMARY_POLL_MS=3600000",
+        "api",
+    )
+    try:
+        start = compose("run", "--rm", *prod_tail, timeout=120.0)
+        if start.returncode != 0:
+            # Some Compose versions reject --rm together with -d; retry without it.
+            docker_force_rm(prod_name)
+            start = compose("run", *prod_tail, timeout=120.0)
+        start_output = (start.stdout or "") + (start.stderr or "")
+        CHECKS.ok(
+            start.returncode == 0 and bool((start.stdout or "").strip()),
+            f"T23 production API container starts detached: {start_output[-400:]}",
+        )
+        health = prod_send("GET", "/healthz")
+        deadline = time.time() + 30.0
+        while health.status != 200 and time.time() < deadline:
+            time.sleep(0.5)
+            health = prod_send("GET", "/healthz")
+        if health.status != 200:
+            logs = subprocess.run(
+                ["docker", "logs", prod_name],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30.0,
+            )
+            raise AssertionError(
+                f"T23 production API /healthz not ready: status={health.status} "
+                f"body={health.text()[:300]} "
+                f"logs={((logs.stdout or '') + (logs.stderr or ''))[-600:]}"
+            )
+        CHECKS.eq(health.status, 200, "T23 production API /healthz responds 200")
+        resp = prod_send(
+            "POST", "/v1/auth/bootstrap", payload={"actor_id": f"prod-gate-{rid}"}
+        )
+        assert_error(resp, 403, "bootstrap_disabled", "T23 production bootstrap disabled")
+        resp = prod_send(
+            "GET", "/v1/tenants", headers={"Authorization": "Bearer bogus-prod-token"}
+        )
+        assert_error(resp, 401, "unauthenticated", "T23 production rejects bogus token")
+        resp = prod_send("GET", "/readyz")
+        CHECKS.eq(
+            (resp.status, (resp.json or {}).get("status")),
+            (200, "ok"),
+            "T23 production /readyz reports status ok",
+        )
+    finally:
+        docker_force_rm(prod_name)
+
+    # --- Production first-admin provisioning CLI (S2) ---
+    cli_admin = f"t23-cli-admin-{rid}"
+    proc = compose(
+        "run", "--rm", "--no-deps", "api", "create-admin", cli_admin, timeout=120.0
+    )
+    cli_out = proc.stdout or ""
+    cli_err = proc.stderr or ""
+    CHECKS.eq(proc.returncode, 0, f"T23 create-admin exits 0: {cli_err[-400:]}")
+    try:
+        issued = json.loads(cli_out.strip().splitlines()[-1])
+    except Exception as exc:
+        raise AssertionError(
+            f"T23 create-admin stdout is not JSON: {cli_out!r} ({exc})"
+        )
+    CHECKS.eq(
+        issued.get("actor", {}).get("actor_id"),
+        cli_admin,
+        "T23 create-admin actor id",
+    )
+    CHECKS.eq(
+        issued.get("actor", {}).get("is_admin"),
+        True,
+        "T23 create-admin actor is_admin true",
+    )
+    cli_token = issued.get("token", "")
+    CHECKS.ok(
+        isinstance(cli_token, str) and cli_token.startswith("fb_"),
+        "T23 create-admin returns a bearer token once",
+    )
+    resp = http("GET", "/v1/me", token=cli_token)
+    CHECKS.eq(resp.status, 200, "T23 create-admin token accepted by GET /v1/me")
+    CHECKS.eq(resp.json.get("actor_id"), cli_admin, "T23 create-admin /v1/me actor_id")
+    CHECKS.eq(resp.json.get("is_admin"), True, "T23 create-admin /v1/me is_admin true")
+
+    prod_cli_admin = f"t23-prod-cli-admin-{rid}"
+    proc = compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "-e",
+        "FB_ENV=production",
+        "-e",
+        "FB_BOOTSTRAP_TOKEN=",
+        "api",
+        "create-admin",
+        prod_cli_admin,
+        timeout=120.0,
+    )
+    CHECKS.eq(
+        proc.returncode,
+        0,
+        f"T23 create-admin works with FB_ENV=production and empty bootstrap token: "
+        f"{(proc.stderr or '')[-400:]}",
+    )
+    prod_cli_token = ""
+    try:
+        prod_issued = json.loads((proc.stdout or "").strip().splitlines()[-1])
+        prod_cli_token = prod_issued.get("token", "")
+    except Exception as exc:
+        raise AssertionError(
+            f"T23 production create-admin stdout is not JSON: {proc.stdout!r} ({exc})"
+        )
+    resp = http("GET", "/v1/me", token=prod_cli_token)
+    CHECKS.eq(
+        (resp.status, resp.json.get("is_admin"), resp.json.get("actor_id")),
+        (200, True, prod_cli_admin),
+        "T23 production create-admin token authenticates as admin",
+    )
+
+    proc = compose(
+        "run", "--rm", "--no-deps", "api", "create-admin", "bad actor id", timeout=120.0
+    )
+    CHECKS.ok(
+        proc.returncode != 0,
+        f"T23 create-admin rejects an actor_id containing a space (rc={proc.returncode})",
+    )
+
+    # --- Action page shell ---
+    resp = http("GET", "/action", token=NO_AUTH)
+    CHECKS.eq(resp.status, 200, "T23 GET /action responds 200 without auth")
+    action_body = resp.text()
+    CHECKS.ok(
+        "text/html" in (resp.header("content-type") or ""),
+        "T23 GET /action content-type is text/html",
+    )
+    CHECKS.ok(
+        "http://" not in action_body and "https://" not in action_body,
+        "T23 GET /action contains no external http(s) resource URLs",
+    )
+    CHECKS.ok(
+        "<title>FactoryBoy Lifecycle Actions</title>" in action_body,
+        "T23 GET /action contains page title",
+    )
+    CHECKS.ok(
+        "sessionStorage" in action_body and 'type="password"' in action_body,
+        "T23 GET /action contains token input and sessionStorage note",
+    )
+    CHECKS.ok(
+        resp.header("x-content-type-options") == "nosniff"
+        and resp.header("referrer-policy") == "no-referrer"
+        and resp.header("cache-control") == "no-store"
+        and "default-src 'none'" in (resp.header("content-security-policy") or "")
+        and "frame-ancestors 'none'" in (resp.header("content-security-policy") or ""),
+        "T23 GET /action sets nosniff, no-referrer, no-store, and CSP headers",
+    )
+
+    # --- GET /v1/me is authenticated and self-scoped ---
+    resp = http("GET", "/v1/me", token=NO_AUTH)
+    assert_error(resp, 401, "unauthenticated", "T23 GET /v1/me without auth")
+
+    resp = http("POST", "/v1/tenants", tenant_payload(f"Tenant T23 {rid}"), token=admin_token)
+    CHECKS.eq(resp.status, 201, "T23 tenant created")
+    tenant_t23 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t23}/factories",
+        factory_payload(f"Factory T23 {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T23 factory created")
+    factory_t23 = resp.json["id"]
+    base_t23 = f"/v1/tenants/{tenant_t23}/factories/{factory_t23}"
+    resp = http(
+        "POST",
+        f"{base_t23}/assets",
+        asset_payload(f"Asset T23 {rid}", f"QR-T23-{rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T23 asset created")
+    asset_t23 = resp.json["id"]
+
+    op_t23 = f"t23-op-{rid}"
+    sup_t23 = f"t23-sup-{rid}"
+    owner_t23 = f"t23-owner-{rid}"
+
+    def create_actor_t23(actor_id):
+        return _send(
+            "POST",
+            "/v1/actors",
+            payload={"actor_id": actor_id},
+            headers=_admin_headers(),
+        )
+
+    resp = create_actor_t23(op_t23)
+    CHECKS.eq(resp.status, 201, "T23 operator actor created")
+    op_t23_token = resp.json["token"]
+    resp = create_actor_t23(sup_t23)
+    CHECKS.eq(resp.status, 201, "T23 supervisor actor created")
+    sup_t23_token = resp.json["token"]
+    resp = create_actor_t23(owner_t23)
+    CHECKS.eq(resp.status, 201, "T23 owner actor created")
+    owner_t23_token = resp.json["token"]
+
+    for actor_id, role in (
+        (op_t23, "operator_reporter"),
+        (sup_t23, "supervisor_technician"),
+        (owner_t23, "owner_manager"),
+    ):
+        resp = http(
+            "POST",
+            f"{base_t23}/memberships",
+            {"actor_id": actor_id, "role": role},
+            token=admin_token,
+        )
+        CHECKS.eq(resp.status, 200, f"T23 assign {role}")
+
+    resp = http("GET", "/v1/me", token=op_t23_token)
+    CHECKS.eq(resp.status, 200, "T23 GET /v1/me for non-admin actor")
+    CHECKS.eq(resp.json.get("actor_id"), op_t23, "T23 /v1/me actor_id")
+    CHECKS.eq(resp.json.get("is_admin"), False, "T23 /v1/me is_admin false")
+    op_memberships = resp.json.get("memberships", [])
+    CHECKS.eq(len(op_memberships), 1, "T23 /v1/me returns only the caller's membership")
+    CHECKS.eq(
+        (
+            op_memberships[0].get("actor_id"),
+            op_memberships[0].get("tenant_id"),
+            op_memberships[0].get("factory_id"),
+            op_memberships[0].get("role"),
+        ),
+        (op_t23, tenant_t23, factory_t23, "operator_reporter"),
+        "T23 /v1/me membership fields",
+    )
+    CHECKS.ok(
+        all(m.get("actor_id") != sup_t23 for m in op_memberships),
+        "T23 /v1/me excludes another actor's membership",
+    )
+    resp = http("GET", f"/v1/actors/{op_t23}/memberships", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T23 admin lists operator memberships")
+    CHECKS.eq(
+        op_memberships,
+        resp.json.get("memberships"),
+        "T23 /v1/me matches admin-visible memberships for the same actor",
+    )
+
+    # --- Page-contract lifecycle flow with web:<uuid> event IDs ---
+    create_event = f"web:{uuid.uuid4()}"
+    resp = http(
+        "POST",
+        f"{base_t23}/tickets",
+        ticket_payload(create_event, asset_t23, "operator_reporter", ts(800), op_t23),
+        token=op_t23_token,
+    )
+    body = compact_applied(resp, 201, "T23 operator web create")
+    t23_ticket = body["ticket"]["id"]
+    CHECKS.eq(
+        (body["ticket"]["status"], body["ticket"]["cycle_no"]),
+        ("New", 1),
+        "T23 ticket starts New at cycle 1",
+    )
+    trans_t23 = f"{base_t23}/tickets/{t23_ticket}/transitions"
+
+    # Role mismatch: operator cannot claim the supervisor role.
+    resp = http(
+        "POST",
+        trans_t23,
+        {
+            "event_id": f"web:{uuid.uuid4()}",
+            "event_type": "ticket.acknowledged",
+            "occurred_at": ts(805),
+            "expected_status": "New",
+            "expected_cycle_no": 1,
+            "actor_role": "supervisor_technician",
+        },
+        token=op_t23_token,
+    )
+    assert_error(resp, 403, "forbidden", "T23 wrong role is forbidden")
+
+    ack_event = f"web:{uuid.uuid4()}"
+    resp = http(
+        "POST",
+        trans_t23,
+        {
+            "event_id": ack_event,
+            "event_type": "ticket.acknowledged",
+            "occurred_at": ts(810),
+            "expected_status": "New",
+            "expected_cycle_no": 1,
+            "actor_role": "supervisor_technician",
+        },
+        token=sup_t23_token,
+    )
+    body = compact_applied(resp, 200, "T23 supervisor web acknowledge")
+    CHECKS.eq(body["ticket"]["status"], "Acknowledged", "T23 ticket Acknowledged")
+    CHECKS.eq(
+        psql(
+            "SELECT actor_id || '|' || actor_role FROM event_ledger "
+            f"WHERE event_id = '{ack_event}'"
+        ),
+        f"{sup_t23}|supervisor_technician",
+        "T23 web event ledger attributes supervisor actor and role",
+    )
+
+    resp = http(
+        "POST",
+        trans_t23,
+        {
+            "event_id": f"web:{uuid.uuid4()}",
+            "event_type": "ticket.acknowledged",
+            "occurred_at": ts(815),
+            "expected_status": "New",
+            "expected_cycle_no": 1,
+            "actor_role": "supervisor_technician",
+        },
+        token=sup_t23_token,
+    )
+    assert_error(resp, 409, "stale_ticket_state", "T23 stale expected_status rejected")
+
+    resp = http(
+        "POST",
+        trans_t23,
+        {
+            "event_id": f"web:{uuid.uuid4()}",
+            "event_type": "ticket.resolved",
+            "occurred_at": ts(816),
+            "expected_status": "Acknowledged",
+            "expected_cycle_no": 2,
+            "actor_role": "supervisor_technician",
+        },
+        token=sup_t23_token,
+    )
+    assert_error(resp, 409, "stale_ticket_state", "T23 stale expected_cycle_no rejected")
+
+    resolve_event = f"web:{uuid.uuid4()}"
+    resp = http(
+        "POST",
+        trans_t23,
+        {
+            "event_id": resolve_event,
+            "event_type": "ticket.resolved",
+            "occurred_at": ts(820),
+            "expected_status": "Acknowledged",
+            "expected_cycle_no": 1,
+            "actor_role": "supervisor_technician",
+        },
+        token=sup_t23_token,
+    )
+    body = compact_applied(resp, 200, "T23 supervisor web resolve")
+    CHECKS.eq(body["ticket"]["status"], "Resolved", "T23 ticket Resolved")
+
+    verify_event = f"web:{uuid.uuid4()}"
+    resp = http(
+        "POST",
+        trans_t23,
+        {
+            "event_id": verify_event,
+            "event_type": "ticket.verified",
+            "occurred_at": ts(830),
+            "expected_status": "Resolved",
+            "expected_cycle_no": 1,
+            "actor_role": "operator_reporter",
+        },
+        token=op_t23_token,
+    )
+    body = compact_applied(resp, 200, "T23 operator web verify")
+    CHECKS.eq(body["ticket"]["status"], "Verified", "T23 ticket Verified")
+
+    reopen_event = f"web:{uuid.uuid4()}"
+    resp = http(
+        "POST",
+        trans_t23,
+        {
+            "event_id": reopen_event,
+            "event_type": "ticket.reopened",
+            "reason": "recurrence",
+            "occurred_at": ts(840),
+            "expected_status": "Verified",
+            "expected_cycle_no": 1,
+            "actor_role": "owner_manager",
+        },
+        token=owner_t23_token,
+    )
+    body = compact_applied(resp, 200, "T23 owner web reopen recurrence")
+    CHECKS.eq(
+        (body["ticket"]["status"], body["ticket"]["cycle_no"]),
+        ("Reopened", 2),
+        "T23 reopen with recurrence increments cycle to 2",
+    )
+
+    resp = http("GET", "/v1/me", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T23 admin GET /v1/me")
+    CHECKS.eq(resp.json.get("is_admin"), True, "T23 admin /v1/me is_admin true")
+    CHECKS.eq(resp.json.get("actor_id"), ADMIN_ACTOR_ID, "T23 admin /v1/me actor_id")
+
+    # ------------------------------------------------------------------ 24
+    section("24. Reporter attribution for ODK ingestion")
+
+    admin_token = bootstrap_admin()
+    resp = http(
+        "POST",
+        "/v1/tenants",
+        tenant_payload(f"Tenant T24 {rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T24 tenant created")
+    tenant_t24 = resp.json["id"]
+    resp = http(
+        "POST",
+        f"/v1/tenants/{tenant_t24}/factories",
+        factory_payload(f"Factory T24 A {rid}", timezone="UTC"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T24 factory created")
+    factory_t24 = resp.json["id"]
+    base_t24 = f"/v1/tenants/{tenant_t24}/factories/{factory_t24}"
+    resp = http(
+        "POST",
+        f"{base_t24}/assets",
+        asset_payload(f"Asset T24 A1 {rid}", f"qr-t24-a1-{rid}"),
+        token=admin_token,
+    )
+    CHECKS.eq(resp.status, 201, "T24 asset created")
+    asset_t24 = resp.json["id"]
+    ingest_t24 = f"{base_t24}/ingest/odk/submissions"
+
+    svc_t24 = f"{prefix}-t24-svc"
+    rep_a_t24 = f"{prefix}-t24-rep-a"
+    rep_b_t24 = f"{prefix}-t24-rep-b"
+    nonop_t24 = f"{prefix}-t24-nonop"
+    svc_token_24 = ensure_actor_token(svc_t24)
+    rep_a_token_24 = ensure_actor_token(rep_a_t24)
+    ensure_actor_token(rep_b_t24)
+    ensure_actor_token(nonop_t24)
+    for actor_id, role in (
+        (svc_t24, "operator_reporter"),
+        (rep_a_t24, "operator_reporter"),
+        (rep_b_t24, "operator_reporter"),
+        (nonop_t24, "supervisor_technician"),
+    ):
+        resp = http(
+            "POST",
+            f"{base_t24}/memberships",
+            {"actor_id": actor_id, "role": role},
+            token=admin_token,
+        )
+        CHECKS.eq(resp.status, 200, f"T24 assign {role} to {actor_id}")
+
+    # --- Admin-only ingest-service flag management ---
+    resp = http(
+        "POST",
+        f"/v1/actors/{svc_t24}/ingest-service",
+        token=rep_a_token_24,
+    )
+    assert_error(resp, 403, "forbidden", "T24 non-admin cannot enable ingest service")
+    resp = http(
+        "DELETE",
+        f"/v1/actors/{svc_t24}/ingest-service",
+        token=rep_a_token_24,
+    )
+    assert_error(resp, 403, "forbidden", "T24 non-admin cannot disable ingest service")
+    resp = http(
+        "POST",
+        f"/v1/actors/{prefix}-t24-unknown/ingest-service",
+        token=admin_token,
+    )
+    assert_error(resp, 404, "not_found", "T24 enable unknown actor is not found")
+
+    resp = http("POST", f"/v1/actors/{svc_t24}/ingest-service", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T24 admin enables ingest service")
+    CHECKS.eq(
+        (resp.json.get("actor_id"), resp.json.get("is_ingest_service")),
+        (svc_t24, True),
+        "T24 enable response body",
+    )
+    resp = http("POST", f"/v1/actors/{svc_t24}/ingest-service", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T24 enabling ingest service is idempotent")
+    CHECKS.eq(resp.json.get("is_ingest_service"), True, "T24 re-enable stays true")
+
+    resp = http("GET", "/v1/me", token=svc_token_24)
+    CHECKS.eq(resp.status, 200, "T24 GET /v1/me for ingest service actor")
+    CHECKS.eq(
+        resp.json.get("is_ingest_service"),
+        True,
+        "T24 /v1/me shows is_ingest_service true",
+    )
+    CHECKS.eq(resp.json.get("is_admin"), False, "T24 ingest service actor is not admin")
+    resp = http("GET", "/v1/me", token=rep_a_token_24)
+    CHECKS.eq(resp.status, 200, "T24 GET /v1/me for reporter actor")
+    CHECKS.eq(
+        resp.json.get("is_ingest_service"),
+        False,
+        "T24 /v1/me shows is_ingest_service false",
+    )
+
+    now24 = datetime.now(timezone.utc).replace(microsecond=0)
+    occurred24 = utc_stamp(now24 - timedelta(minutes=2))
+
+    def t24_payload(submission_id, **overrides):
+        payload = {
+            "submission_id": submission_id,
+            "form_version": "breakdown-v1",
+            "asset_id": asset_t24,
+            "occurred_at": occurred24,
+            "actor_role": "operator_reporter",
+        }
+        payload.update(overrides)
+        return payload
+
+    # --- Ingest-service token attributes to reporter A, replays, conflicts ---
+    sub_a = f"uuid:{rid}-t24-sub-a"
+    event_a = f"odk:{sub_a}"
+    payload_a = t24_payload(sub_a, reporter=rep_a_t24)
+    resp = http("POST", ingest_t24, payload_a, token=svc_token_24)
+    body_a = assert_applied(
+        resp, 201, event_a, False, "T24 service token ingests reporter A"
+    )
+    ticket_a = body_a["ticket"]["id"]
+    CHECKS.eq(
+        psql(
+            "SELECT actor_id || '|' || actor_role FROM event_ledger "
+            f"WHERE event_id = '{event_a}'"
+        ),
+        f"{rep_a_t24}|operator_reporter",
+        "T24 ledger attributes reporter A as operator_reporter",
+    )
+
+    resp = http("POST", ingest_t24, payload_a, token=svc_token_24)
+    replay_a = assert_applied(
+        resp, 200, event_a, True, "T24 replay reporter A via service token"
+    )
+    CHECKS.eq(replay_a["ticket"]["id"], ticket_a, "T24 replay returns the same ticket")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM tickets WHERE asset_id = '{asset_t24}'"),
+        "1",
+        "T24 replay adds no ticket row",
+    )
+
+    resp = http(
+        "POST",
+        ingest_t24,
+        t24_payload(sub_a, reporter=rep_b_t24),
+        token=svc_token_24,
+    )
+    assert_error(
+        resp,
+        409,
+        "event_id_conflict",
+        "T24 same submission with reporter B conflicts on event_id",
+    )
+
+    # --- Without a reporter (or blank) the token actor is attributed ---
+    sub_none = f"uuid:{rid}-t24-sub-none"
+    event_none = f"odk:{sub_none}"
+    resp = http("POST", ingest_t24, t24_payload(sub_none), token=svc_token_24)
+    assert_applied(
+        resp, 201, event_none, False, "T24 service token ingest without reporter"
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT actor_id || '|' || actor_role FROM event_ledger "
+            f"WHERE event_id = '{event_none}'"
+        ),
+        f"{svc_t24}|operator_reporter",
+        "T24 ledger without reporter attributes the token actor",
+    )
+
+    sub_blank = f"uuid:{rid}-t24-sub-blank"
+    event_blank = f"odk:{sub_blank}"
+    resp = http(
+        "POST",
+        ingest_t24,
+        t24_payload(sub_blank, reporter="   "),
+        token=svc_token_24,
+    )
+    assert_applied(
+        resp, 201, event_blank, False, "T24 blank reporter treated as absent"
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT actor_id || '|' || actor_role FROM event_ledger "
+            f"WHERE event_id = '{event_blank}'"
+        ),
+        f"{svc_t24}|operator_reporter",
+        "T24 blank reporter attributes the token actor",
+    )
+
+    # --- Unknown, non-operator, and malformed reporters are rejected ---
+    tickets_before_24 = psql(
+        f"SELECT count(*) FROM tickets WHERE factory_id = '{factory_t24}'"
+    )
+    resp = http(
+        "POST",
+        ingest_t24,
+        t24_payload(
+            f"uuid:{rid}-t24-sub-unknown-rep",
+            reporter=f"{prefix}-t24-unknown-rep",
+        ),
+        token=svc_token_24,
+    )
+    assert_error(resp, 400, "invalid_request", "T24 unknown reporter rejected")
+    resp = http(
+        "POST",
+        ingest_t24,
+        t24_payload(f"uuid:{rid}-t24-sub-nonop-rep", reporter=nonop_t24),
+        token=svc_token_24,
+    )
+    assert_error(resp, 400, "invalid_request", "T24 non-operator reporter rejected")
+    resp = http(
+        "POST",
+        ingest_t24,
+        t24_payload(f"uuid:{rid}-t24-sub-bad-rep", reporter="bad reporter"),
+        token=svc_token_24,
+    )
+    assert_error(resp, 400, "invalid_request", "T24 malformed reporter rejected")
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM tickets WHERE factory_id = '{factory_t24}'"),
+        tickets_before_24,
+        "T24 rejected reporter cases created no tickets",
+    )
+
+    # --- Non-service operator: different reporter 403, self 201 ---
+    resp = http(
+        "POST",
+        ingest_t24,
+        t24_payload(f"uuid:{rid}-t24-sub-other", reporter=rep_b_t24),
+        token=rep_a_token_24,
+    )
+    assert_error(
+        resp,
+        403,
+        "forbidden",
+        "T24 non-service actor cannot attribute to another reporter",
+    )
+    sub_self = f"uuid:{rid}-t24-sub-self"
+    event_self = f"odk:{sub_self}"
+    resp = http(
+        "POST",
+        ingest_t24,
+        t24_payload(sub_self, reporter=rep_a_t24),
+        token=rep_a_token_24,
+    )
+    assert_applied(
+        resp, 201, event_self, False, "T24 non-service actor may set reporter self"
+    )
+    CHECKS.eq(
+        psql(
+            "SELECT actor_id || '|' || actor_role FROM event_ledger "
+            f"WHERE event_id = '{event_self}'"
+        ),
+        f"{rep_a_t24}|operator_reporter",
+        "T24 self-reporter attributes the actor to itself",
+    )
+
+    # --- Disabling the flag revokes cross-actor attribution ---
+    resp = http("DELETE", f"/v1/actors/{svc_t24}/ingest-service", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T24 admin disables ingest service")
+    CHECKS.eq(
+        (resp.json.get("actor_id"), resp.json.get("is_ingest_service")),
+        (svc_t24, False),
+        "T24 disable response body",
+    )
+    resp = http("DELETE", f"/v1/actors/{svc_t24}/ingest-service", token=admin_token)
+    CHECKS.eq(resp.status, 200, "T24 disabling ingest service is idempotent")
+    CHECKS.eq(resp.json.get("is_ingest_service"), False, "T24 re-disable stays false")
+    resp = http("GET", "/v1/me", token=svc_token_24)
+    CHECKS.eq(
+        resp.json.get("is_ingest_service"),
+        False,
+        "T24 /v1/me shows is_ingest_service false after DELETE",
+    )
+    tickets_before_delete = psql(
+        f"SELECT count(*) FROM tickets WHERE factory_id = '{factory_t24}'"
+    )
+    resp = http(
+        "POST",
+        ingest_t24,
+        t24_payload(f"uuid:{rid}-t24-sub-after-delete", reporter=rep_a_t24),
+        token=svc_token_24,
+    )
+    assert_error(
+        resp,
+        403,
+        "forbidden",
+        "T24 disabled ingest service cannot attribute reporter A",
+    )
+    CHECKS.eq(
+        psql(f"SELECT count(*) FROM tickets WHERE factory_id = '{factory_t24}'"),
+        tickets_before_delete,
+        "T24 disabled attribution created no ticket",
+    )
+
 
 def main() -> int:
     try:

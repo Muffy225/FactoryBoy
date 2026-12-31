@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FactoryBoy Lifecycle Actions</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 1rem; line-height: 1.4; }
+  h1 { font-size: 1.25rem; }
+  .note { background: #f4f4f4; border-left: 3px solid #666; padding: 0.5rem 0.75rem; }
+  fieldset { border: 1px solid #bbb; margin: 1rem 0; padding: 0.75rem; }
+  label { display: block; margin-bottom: 0.25rem; }
+  input[type="password"], select { width: 100%; max-width: 28rem; padding: 0.4rem; margin-bottom: 0.5rem; }
+  button { padding: 0.4rem 0.75rem; margin: 0.15rem 0.25rem 0.15rem 0; cursor: pointer; }
+  table { border-collapse: collapse; width: 100%; margin-top: 0.5rem; }
+  th, td { border: 1px solid #ccc; padding: 0.35rem; text-align: left; vertical-align: top; font-size: 0.9rem; }
+  .roles { display: block; font-size: 0.8rem; color: #444; }
+  .msg { white-space: pre-wrap; }
+  .error { color: #a00; }
+</style>
+</head>
+<body>
+<h1>FactoryBoy Lifecycle Actions</h1>
+<p class="note">This page requires connectivity to the FactoryBoy API. The bearer token is kept only in this browser tab&rsquo;s sessionStorage and is never shown on the page or written to logs.</p>
+
+<fieldset>
+  <legend>Session</legend>
+  <label for="token">Bearer token</label>
+  <input id="token" type="password" autocomplete="off" spellcheck="false">
+  <div>
+    <button id="load" type="button">Load</button>
+    <button id="signout" type="button">Sign out</button>
+  </div>
+</fieldset>
+
+<p id="status" class="msg" role="status" aria-live="polite"></p>
+
+<fieldset id="who" hidden>
+  <legend>Identity</legend>
+  <p>Actor: <strong id="actor"></strong></p>
+  <label for="membership">Membership</label>
+  <select id="membership"></select>
+</fieldset>
+
+<fieldset id="tickets-box" hidden>
+  <legend>Tickets</legend>
+  <p id="tickets-note"></p>
+  <table>
+    <thead>
+      <tr><th scope="col">Ticket</th><th scope="col">Asset</th><th scope="col">Status</th><th scope="col">Cycle</th><th scope="col">Updated</th><th scope="col">Actions</th></tr>
+    </thead>
+    <tbody id="tickets"></tbody>
+  </table>
+</fieldset>
+
+<script>
+(function () {
+  "use strict";
+  var STORAGE_KEY = "fb_action_token";
+  var MAX_PAGES = 10;
+  var token = "";
+  var memberships = [];
+  var current = null;
+
+  var ACTIONS = {
+    "New": [
+      { label: "Acknowledge", event_type: "ticket.acknowledged", roles: "normally allowed: supervisor_technician" }
+    ],
+    "Reopened": [
+      { label: "Acknowledge", event_type: "ticket.acknowledged", roles: "normally allowed: supervisor_technician" }
+    ],
+    "Acknowledged": [
+      { label: "Resolve", event_type: "ticket.resolved", roles: "normally allowed: supervisor_technician" }
+    ],
+    "Resolved": [
+      { label: "Verify", event_type: "ticket.verified", roles: "normally allowed: operator_reporter or owner_manager" },
+      { label: "Still Down", event_type: "ticket.still_down", roles: "normally allowed: operator_reporter" },
+      { label: "Reopen - failed verification", event_type: "ticket.reopened", reason: "failed_verification", roles: "normally allowed: owner_manager" }
+    ],
+    "Verified": [
+      { label: "Reopen - recurrence", event_type: "ticket.reopened", reason: "recurrence", roles: "normally allowed: owner_manager" }
+    ]
+  };
+
+  function $(id) { return document.getElementById(id); }
+
+  function setStatus(text, isError) {
+    var el = $("status");
+    el.textContent = text || "";
+    el.className = "msg" + (isError ? " error" : "");
+  }
+
+  function api(path, options) {
+    var opts = options || {};
+    var headers = {};
+    if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+    if (token) headers["Authorization"] = "Bearer " + token;
+    return fetch(path, {
+      method: opts.method || "GET",
+      headers: headers,
+      body: opts.body,
+      cache: "no-store"
+    }).then(function (resp) {
+      return resp.text().then(function (text) {
+        var body = null;
+        try { body = text ? JSON.parse(text) : null; } catch (err) { body = null; }
+        return { status: resp.status, body: body };
+      });
+    });
+  }
+
+  function errorText(res) {
+    if (res.body && res.body.error) {
+      return res.status + " " + res.body.error.code + ": " + res.body.error.message;
+    }
+    return "HTTP " + res.status;
+  }
+
+  function clearTickets() {
+    var tbody = $("tickets");
+    while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+    $("tickets-note").textContent = "";
+  }
+
+  function newEventId() {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return "web:" + crypto.randomUUID();
+    }
+    if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+      var bytes = new Uint8Array(16);
+      crypto.getRandomValues(bytes);
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      var hex = "";
+      for (var i = 0; i < bytes.length; i++) {
+        hex += (bytes[i] + 0x100).toString(16).slice(1);
+        if (i === 3 || i === 5 || i === 7 || i === 9) hex += "-";
+      }
+      return "web:" + hex;
+    }
+    return "web:" + Date.now().toString(16) + "-" +
+      Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2);
+  }
+
+  function loadTicketsSafe() {
+    return loadTickets().catch(function (err) {
+      setStatus("Ticket list failed: network error (" + String(err) + ")", true);
+    });
+  }
+
+  function loadTickets() {
+    clearTickets();
+    if (!current) return Promise.resolve();
+    var base = "/v1/tenants/" + encodeURIComponent(current.membership.tenant_id) +
+      "/factories/" + encodeURIComponent(current.membership.factory_id) + "/tickets?limit=100";
+    var tickets = [];
+    var pages = 0;
+    function page(path) {
+      return api(path).then(function (res) {
+        if (res.status !== 200 || !res.body) {
+          setStatus("Ticket list failed: " + errorText(res), true);
+          return;
+        }
+        tickets = tickets.concat(res.body.tickets || []);
+        pages += 1;
+        if (res.body.next_cursor && pages < MAX_PAGES) {
+          return page(base + "&cursor=" + encodeURIComponent(res.body.next_cursor));
+        }
+        renderTickets(tickets, pages, !!res.body.next_cursor);
+      });
+    }
+    return page(base);
+  }
+
+  function renderTickets(tickets, pages, truncated) {
+    var tbody = $("tickets");
+    while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+    $("tickets-note").textContent = tickets.length + " ticket(s) shown across " + pages +
+      " page(s)" + (truncated ? " (more pages exist; page cap reached)" : "");
+    if (tickets.length === 0) {
+      var emptyRow = document.createElement("tr");
+      var emptyCell = document.createElement("td");
+      emptyCell.colSpan = 6;
+      emptyCell.textContent = "No tickets in this factory.";
+      emptyRow.appendChild(emptyCell);
+      tbody.appendChild(emptyRow);
+      return;
+    }
+    tickets.forEach(function (ticket) {
+      var row = document.createElement("tr");
+      [ticket.id, ticket.asset_id, ticket.status, String(ticket.cycle_no), ticket.updated_at]
+        .forEach(function (value) {
+          var cell = document.createElement("td");
+          cell.textContent = value === undefined || value === null ? "" : String(value);
+          row.appendChild(cell);
+        });
+      var actionsCell = document.createElement("td");
+      var actions = ACTIONS[ticket.status] || [];
+      if (actions.length === 0) {
+        actionsCell.textContent = "No actions for this status.";
+      }
+      actions.forEach(function (action) {
+        var button = document.createElement("button");
+        button.type = "button";
+        button.textContent = action.label;
+        button.disabled = !current || !current.membership.role;
+        button.addEventListener("click", function () {
+          runAction(ticket, action, button);
+        });
+        actionsCell.appendChild(button);
+        var hint = document.createElement("span");
+        hint.className = "roles";
+        hint.textContent = action.roles;
+        actionsCell.appendChild(hint);
+      });
+      row.appendChild(actionsCell);
+      tbody.appendChild(row);
+    });
+  }
+
+  function runAction(ticket, action, button) {
+    if (!current) return;
+    var payload = {
+      event_id: newEventId(),
+      event_type: action.event_type,
+      occurred_at: new Date().toISOString(),
+      expected_status: ticket.status,
+      expected_cycle_no: ticket.cycle_no,
+      actor_role: current.membership.role
+    };
+    if (action.event_type === "ticket.reopened") payload.reason = action.reason;
+    var path = "/v1/tenants/" + encodeURIComponent(current.membership.tenant_id) +
+      "/factories/" + encodeURIComponent(current.membership.factory_id) +
+      "/tickets/" + encodeURIComponent(ticket.id) + "/transitions";
+    button.disabled = true;
+    api(path, { method: "POST", body: JSON.stringify(payload) }).then(function (res) {
+      if (res.status >= 200 && res.status < 300 && res.body && res.body.ticket) {
+        setStatus("Outcome: " + res.body.outcome + " (replayed: " + res.body.replayed +
+          "); ticket " + res.body.ticket.status + ", cycle " + res.body.ticket.cycle_no, false);
+      } else {
+        setStatus("Action failed: " + errorText(res), true);
+      }
+      return loadTicketsSafe();
+    }).catch(function (err) {
+      setStatus("Action failed: network error (" + String(err) + ")", true);
+      return loadTicketsSafe();
+    });
+  }
+
+  function renderIdentity(me) {
+    $("actor").textContent = me.actor_id;
+    $("who").hidden = false;
+    var select = $("membership");
+    while (select.firstChild) select.removeChild(select.firstChild);
+    memberships = me.memberships || [];
+    memberships.forEach(function (membership, index) {
+      var option = document.createElement("option");
+      option.value = String(index);
+      option.textContent = membership.tenant_id + " / " + membership.factory_id + " / " + membership.role;
+      select.appendChild(option);
+    });
+    if (memberships.length === 0) {
+      var none = document.createElement("option");
+      none.value = "";
+      none.textContent = "No memberships";
+      select.appendChild(none);
+      select.disabled = true;
+      current = null;
+      $("tickets-box").hidden = true;
+      setStatus("Signed in as " + me.actor_id +
+        (me.is_admin ? " (platform admin, no factory memberships)." : " (no factory memberships)."), false);
+      return;
+    }
+    select.disabled = false;
+    current = { me: me, membership: memberships[0] };
+    select.value = "0";
+    $("tickets-box").hidden = false;
+    setStatus("Signed in as " + me.actor_id + ".", false);
+    loadTicketsSafe();
+  }
+
+  function loadMe() {
+    setStatus("Loading...", false);
+    return api("/v1/me").then(function (res) {
+      if (res.status === 401) {
+        token = "";
+        current = null;
+        try { sessionStorage.removeItem(STORAGE_KEY); } catch (err) { /* storage unavailable */ }
+        $("who").hidden = true;
+        $("tickets-box").hidden = true;
+        clearTickets();
+        setStatus("Not authorized (401). Enter a valid bearer token and press Load.", true);
+        return;
+      }
+      if (res.status !== 200 || !res.body) {
+        setStatus("Identity lookup failed: " + errorText(res), true);
+        return;
+      }
+      renderIdentity(res.body);
+    }).catch(function (err) {
+      setStatus("Identity lookup failed: network error (" + String(err) + ")", true);
+    });
+  }
+
+  function signOut() {
+    token = "";
+    memberships = [];
+    current = null;
+    try { sessionStorage.removeItem(STORAGE_KEY); } catch (err) { /* storage unavailable */ }
+    $("token").value = "";
+    $("actor").textContent = "";
+    var select = $("membership");
+    while (select.firstChild) select.removeChild(select.firstChild);
+    select.disabled = true;
+    $("who").hidden = true;
+    $("tickets-box").hidden = true;
+    clearTickets();
+    setStatus("Signed out. Token removed from this tab sessionStorage.", false);
+  }
+
+  $("load").addEventListener("click", function () {
+    var input = $("token");
+    var candidate = input.value.trim();
+    if (candidate) {
+      token = candidate;
+      try { sessionStorage.setItem(STORAGE_KEY, token); } catch (err) { /* storage unavailable */ }
+    } else {
+      try { token = sessionStorage.getItem(STORAGE_KEY) || ""; } catch (err) { token = ""; }
+    }
+    input.value = "";
+    if (!token) {
+      setStatus("Enter a bearer token first.", true);
+      return;
+    }
+    loadMe();
+  });
+
+  $("signout").addEventListener("click", signOut);
+
+  $("membership").addEventListener("change", function (event) {
+    if (!current) return;
+    var index = event.target.value;
+    if (index === "") return;
+    current = { me: current.me, membership: memberships[Number(index)] };
+    loadTicketsSafe();
+  });
+
+  try { token = sessionStorage.getItem(STORAGE_KEY) || ""; } catch (err) { token = ""; }
+  if (token) {
+    loadMe();
+  }
+})();
+</script>
+</body>
+</html>

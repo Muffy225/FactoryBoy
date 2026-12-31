@@ -60,14 +60,20 @@ services:
       MONGODB_URI: mongodb://mongo:27017
       MONGODB_DATABASE: factoryboy
       FB_HTTP_ADDR: 0.0.0.0:8080
+      # Local Compose defaults FB_ENV=development and injects the dev bootstrap
+      # secret only when FB_BOOTSTRAP_TOKEN is unset. A production deployment
+      # sets FB_ENV=production and FB_BOOTSTRAP_TOKEN= (explicit empty), not
+      # this local Compose file.
+      FB_ENV: ${FB_ENV:-development}
       RUST_LOG: info
       FB_RATE_LIMIT_PER_MINUTE: ${FB_RATE_LIMIT_PER_MINUTE:-120}
       FB_EVENT_CACHE_TTL_SECONDS: 300
       FB_PROJECTION_POLL_MS: 500
       FB_ESCALATION_POLL_MS: 500
       FB_SUMMARY_POLL_MS: 500
-      # Local-only dev bootstrap secret for POST /v1/auth/bootstrap.
-      FB_BOOTSTRAP_TOKEN: ${FB_BOOTSTRAP_TOKEN:-factoryboy-local-bootstrap}
+      # Local-only dev bootstrap secret for POST /v1/auth/bootstrap. No colon:
+      # an explicit empty FB_BOOTSTRAP_TOKEN stays empty and disables bootstrap.
+      FB_BOOTSTRAP_TOKEN: ${FB_BOOTSTRAP_TOKEN-factoryboy-local-bootstrap}
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
