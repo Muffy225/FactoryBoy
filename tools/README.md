@@ -1,6 +1,6 @@
 # Repository Tooling
 
-This directory holds the repository's local checks. The engine service vertical slice is implemented separately as a local synthetic-data prototype (see [ADR 0002](../docs/decisions/0002-engine-service.md) and the root README's [Local verification record](../README.md#local-verification-record-2026-12-29)); these checks do not build or run it.
+This directory holds the repository's local checks and build tools. The engine service vertical slice is implemented separately as a local synthetic-data prototype (see [ADR 0002](../docs/decisions/0002-engine-service.md) and the root README's [Local verification record](../README.md#local-verification-record-2026-12-29)); these checks do not build or run it.
 
 ## Repository check
 
@@ -35,6 +35,23 @@ python tools/check_repo.py
 - **Scope of the file scan:** the secret scan skips binary files and common ignored/vendor/build directories (`.git`, `target` for Cargo/Rust build outputs, virtualenvs, `node_modules`, Python caches). The env-file check skips `.git` and `target`.
 - **Required-file list is fixed in the script:** adding a new required doc means updating `REQUIRED_FILES` in `tools/check_repo.py`.
 - **Local-only files skipped:** git-ignored coding-agent files (`AGENTS.md`, `opencode.json`, `.opencode/`) are excluded from the link and secret scans, so results match a fresh clone.
+
+## ODK form build
+
+Run from the repository root:
+
+```text
+python tools/build_odk_forms.py
+python tools/build_odk_forms.py --validate
+python tools/build_odk_forms.py --validate --odk-validate-jar PATH
+python tools/build_odk_forms.py --out-dir PATH
+python tools/build_odk_forms.py --force
+```
+
+- **Requirements:** Python 3.9+ (verified locally on Python 3.14.6); `openpyxl` (3.1.5 verified) and `pyxform` (5.0.0 verified) for building. For `--validate`: Java on `PATH` plus the ODK Validate jar (located inside the installed pyxform package by default, overridable with `--odk-validate-jar PATH`).
+- **Behaviour:** writes `factoryboy_breakdown.xlsx/.xml`, `factoryboy_breakdown_correction.xlsx/.xml`, and writes `media/{assets,reporters,categories}.csv` under `integrations/odk/` (or `--out-dir PATH`) only when missing; existing `media/*.csv` files are kept unless `--force` is given, so private per-factory lists are not overwritten. The build is deterministic (fixed workbook metadata and zip entry timestamps, LF line endings, final newline). It converts with pyxform `validate=False` and runs `java -Djava.awt.headless=true -jar <jar> <xml>` directly, because pyxform's `validate=True` fails on this Windows setup. It fails on pyxform warnings, validator failures, or missing dependencies. No network access; synthetic placeholder media only (real per-factory lists stay private).
+- **Verified locally (2026-12-31):** `python tools/build_odk_forms.py --validate` exited `0`; no pyxform warnings; both forms printed `>> Xform is valid!`; repeat builds were byte-identical.
+- **Limitations:** offline artifact validation only; not device-tested and not uploaded to ODK Central. Details are in [integrations/odk/README.md](../integrations/odk/README.md) and [docs/odk-form-design.md](../docs/odk-form-design.md).
 
 ## Indexing and search notes
 

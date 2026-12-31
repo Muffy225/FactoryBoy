@@ -107,7 +107,7 @@ The workflow roles are **proposed**. Role-to-person mapping, separation of dutie
 - **Append-only event history:** every state-affecting action gets a new durable unique `event_id` in the PostgreSQL append-only `event_ledger` (written by the Rust API in the same transaction as the state change) with actor, timestamp, event type, ticket/cycle, outcome, and payload digest; the C++ transition module validates transitions. Direct edits to status/cycle fields are not an approved operating path, and direct Baserow status/cycle edits are disabled.
 - **Corrections affecting workflow** (for example, wrong asset or category) are handled as a new linked event with a new `event_id`; existing ledger rows and prior transitions are not overwritten. How the workflow side records a correction without an invalid transition is finalized in the architecture build.
 - **One ODK `instanceID` is not a ticket or lifecycle ID.** It may seed the creation event ID, but every later action uses its own event ID. Ticket ID is stable across cycles.
-- **Pilot build note:** the engine's `POST .../ingest/odk/submissions` endpoint derives the creation event ID as `odk:{submission_id}` and stores `source_submission_id`/`source_form_version` references only; raw evidence stays in ODK Central, and the n8n side resolves the scanned QR through the directory API before calling it.
+- **Pilot build note:** the engine's `POST .../ingest/odk/submissions` endpoint derives the creation event ID as `odk:{submission_id}` and stores `source_submission_id`/`source_form_version` references only; raw evidence stays in ODK Central, and the n8n side resolves the effective asset code (scanned QR or manual list selection) through the directory API before calling it.
 
 ## PM minimum
 

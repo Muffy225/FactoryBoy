@@ -1,0 +1,139 @@
+<?xml version="1.0"?>
+<h:html xmlns="http://www.w3.org/2002/xforms" xmlns:h="http://www.w3.org/1999/xhtml" xmlns:ev="http://www.w3.org/2001/xml-events" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:jr="http://openrosa.org/javarosa" xmlns:orx="http://openrosa.org/xforms" xmlns:odk="http://www.opendatakit.org/xforms">
+  <h:head>
+    <h:title>FactoryBoy Breakdown Correction</h:title>
+    <model odk:xforms-version="1.0.0">
+      <instance>
+        <data id="factoryboy_breakdown_correction" version="2026123101">
+          <start/>
+          <end/>
+          <original_instance_id/>
+          <reporter/>
+          <correction_fields/>
+          <corrected_asset_group>
+            <corrected_qr/>
+            <corrected_asset_manual/>
+          </corrected_asset_group>
+          <corrected_asset_code/>
+          <corrected_asset_label/>
+          <corrected_asset_confirmed/>
+          <corrected_category/>
+          <corrected_description/>
+          <corrected_photo/>
+          <correction_reason/>
+          <corrected_at/>
+          <meta>
+            <instanceID/>
+            <instanceName/>
+          </meta>
+        </data>
+      </instance>
+      <instance id="reporters" src="jr://file-csv/reporters.csv"/>
+      <instance id="assets" src="jr://file-csv/assets.csv"/>
+      <instance id="categories" src="jr://file-csv/categories.csv"/>
+      <instance id="correction_fields">
+        <root>
+          <item>
+            <name>asset</name>
+            <label>Asset</label>
+          </item>
+          <item>
+            <name>category</name>
+            <label>Category</label>
+          </item>
+          <item>
+            <name>description</name>
+            <label>Description</label>
+          </item>
+          <item>
+            <name>photo</name>
+            <label>Photo</label>
+          </item>
+        </root>
+      </instance>
+      <bind nodeset="/data/start" jr:preload="timestamp" type="dateTime" jr:preloadParams="start"/>
+      <bind nodeset="/data/end" jr:preload="timestamp" type="dateTime" jr:preloadParams="end"/>
+      <bind nodeset="/data/original_instance_id" type="string" required="true()" jr:requiredMsg="Enter the original submission ID." constraint="regex(., '^[A-Za-z0-9._:-]{1,196}$')" jr:constraintMsg="Enter the original submission ID exactly as shown."/>
+      <bind nodeset="/data/reporter" type="string" required="true()" jr:requiredMsg="Select your name."/>
+      <bind nodeset="/data/correction_fields" type="string" required="true()" jr:requiredMsg="Choose at least one part to correct."/>
+      <bind nodeset="/data/corrected_asset_group" relevant="selected( /data/correction_fields , 'asset')"/>
+      <bind nodeset="/data/corrected_asset_group/corrected_qr" type="barcode"/>
+      <bind nodeset="/data/corrected_asset_group/corrected_asset_manual" type="string" required="string-length( /data/corrected_asset_group/corrected_qr ) = 0 or count(instance('assets')/root/item[name =  /data/corrected_asset_group/corrected_qr ]) = 1 = false()" jr:requiredMsg="Choose the asset from the list, or scan a valid QR label." constraint="string-length(.) &gt; 0 and count(instance('assets')/root/item[name = .]) = 1" jr:constraintMsg="Choose an asset from the list."/>
+      <bind nodeset="/data/corrected_asset_code" type="string" calculate="if(string-length( /data/corrected_asset_group/corrected_asset_manual ) &gt; 0,  /data/corrected_asset_group/corrected_asset_manual ,  /data/corrected_asset_group/corrected_qr )"/>
+      <bind nodeset="/data/corrected_asset_label" type="string" calculate="instance('assets')/root/item[name =  /data/corrected_asset_code ]/label"/>
+      <bind nodeset="/data/corrected_asset_confirmed" readonly="true()" type="string" relevant="string-length( /data/corrected_asset_label ) &gt; 0"/>
+      <bind nodeset="/data/corrected_category" type="string" required="true()" jr:requiredMsg="Choose a category." relevant="selected( /data/correction_fields , 'category')"/>
+      <bind nodeset="/data/corrected_description" type="string" required="true()" jr:requiredMsg="Describe the corrected problem." constraint="string-length(normalize-space(.)) &gt; 0" jr:constraintMsg="Describe the corrected problem." relevant="selected( /data/correction_fields , 'description')"/>
+      <bind nodeset="/data/corrected_photo" type="binary" required="true()" jr:requiredMsg="Take a photo." relevant="selected( /data/correction_fields , 'photo')" orx:max-pixels="1024"/>
+      <bind nodeset="/data/correction_reason" type="string" required="true()" jr:requiredMsg="Give a reason for the correction." constraint="string-length(normalize-space(.)) &gt; 0" jr:constraintMsg="Give a reason for the correction."/>
+      <bind nodeset="/data/corrected_at" type="dateTime" required="true()" jr:requiredMsg="Enter when the correction was made." constraint=". &lt;= now()" jr:constraintMsg="The time cannot be in the future."/>
+      <setvalue ref="/data/corrected_at" event="odk-instance-first-load" value="now()"/>
+      <bind nodeset="/data/meta/instanceID" type="string" readonly="true()" jr:preload="uid"/>
+      <bind nodeset="/data/meta/instanceName" type="string" calculate="concat('Correction - ',  /data/original_instance_id )"/>
+    </model>
+  </h:head>
+  <h:body>
+    <input ref="/data/original_instance_id">
+      <label>Original submission ID</label>
+      <hint>Copy the submission ID from the original report (it starts with uuid:).</hint>
+    </input>
+    <select1 ref="/data/reporter">
+      <label>Who is reporting this correction?</label>
+      <hint>Select your name.</hint>
+      <itemset nodeset="instance('reporters')/root/item">
+        <value ref="name"/>
+        <label ref="label"/>
+      </itemset>
+    </select1>
+    <select ref="/data/correction_fields">
+      <label>What are you correcting?</label>
+      <hint>Choose every part of the original report you are correcting.</hint>
+      <itemset nodeset="instance('correction_fields')/root/item">
+        <value ref="name"/>
+        <label ref="label"/>
+      </itemset>
+    </select>
+    <group appearance="field-list" ref="/data/corrected_asset_group">
+      <label>Corrected asset</label>
+      <input ref="/data/corrected_asset_group/corrected_qr">
+        <label>Scan the correct asset QR label</label>
+        <hint>Tap Scan and point at the label. If it will not scan, choose the asset below.</hint>
+      </input>
+      <select1 ref="/data/corrected_asset_group/corrected_asset_manual">
+        <label>Or choose the correct asset from the list</label>
+        <hint>Only if the QR label cannot be scanned.</hint>
+        <itemset nodeset="instance('assets')/root/item">
+          <value ref="name"/>
+          <label ref="label"/>
+        </itemset>
+      </select1>
+    </group>
+    <input ref="/data/corrected_asset_confirmed">
+      <label>Corrected asset: <output value=" /data/corrected_asset_label "/></label>
+      <hint>Check this is the right machine. If it is wrong, scan again or choose from the list.</hint>
+    </input>
+    <select1 ref="/data/corrected_category">
+      <label>Corrected category</label>
+      <itemset nodeset="instance('categories')/root/item">
+        <value ref="name"/>
+        <label ref="label"/>
+      </itemset>
+    </select1>
+    <input ref="/data/corrected_description" appearance="multiline">
+      <label>Corrected description</label>
+      <hint>Do not include names, phone numbers or customer details.</hint>
+    </input>
+    <upload ref="/data/corrected_photo" mediatype="image/*" appearance="new">
+      <label>Corrected photo</label>
+      <hint>Take a new photo that replaces the original. Keep faces, ID cards and whiteboards out of the photo.</hint>
+    </upload>
+    <input ref="/data/correction_reason" appearance="multiline">
+      <label>Why is this correction needed?</label>
+      <hint>Say what was wrong and what changed.</hint>
+    </input>
+    <input ref="/data/corrected_at">
+      <label>When are you making this correction?</label>
+      <hint>Defaults to now.</hint>
+    </input>
+  </h:body>
+</h:html>

@@ -1,0 +1,96 @@
+<?xml version="1.0"?>
+<h:html xmlns="http://www.w3.org/2002/xforms" xmlns:h="http://www.w3.org/1999/xhtml" xmlns:ev="http://www.w3.org/2001/xml-events" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:jr="http://openrosa.org/javarosa" xmlns:orx="http://openrosa.org/xforms" xmlns:odk="http://www.opendatakit.org/xforms">
+  <h:head>
+    <h:title>FactoryBoy Breakdown Report</h:title>
+    <model odk:xforms-version="1.0.0">
+      <instance>
+        <data id="factoryboy_breakdown" version="2026123101">
+          <start/>
+          <end/>
+          <reporter/>
+          <asset_group>
+            <qr_code/>
+            <asset_manual/>
+          </asset_group>
+          <asset_code/>
+          <asset_label/>
+          <asset_confirmed/>
+          <category/>
+          <description/>
+          <photo/>
+          <occurred_at/>
+          <meta>
+            <instanceID/>
+            <instanceName/>
+          </meta>
+        </data>
+      </instance>
+      <instance id="reporters" src="jr://file-csv/reporters.csv"/>
+      <instance id="assets" src="jr://file-csv/assets.csv"/>
+      <instance id="categories" src="jr://file-csv/categories.csv"/>
+      <bind nodeset="/data/start" jr:preload="timestamp" type="dateTime" jr:preloadParams="start"/>
+      <bind nodeset="/data/end" jr:preload="timestamp" type="dateTime" jr:preloadParams="end"/>
+      <bind nodeset="/data/reporter" type="string" required="true()" jr:requiredMsg="Select your name."/>
+      <bind nodeset="/data/asset_group/qr_code" type="barcode"/>
+      <bind nodeset="/data/asset_group/asset_manual" type="string" required="string-length( /data/asset_group/qr_code ) = 0 or count(instance('assets')/root/item[name =  /data/asset_group/qr_code ]) = 1 = false()" jr:requiredMsg="Choose the asset from the list, or scan a valid QR label." constraint="string-length(.) &gt; 0 and count(instance('assets')/root/item[name = .]) = 1" jr:constraintMsg="Choose an asset from the list."/>
+      <bind nodeset="/data/asset_code" type="string" calculate="if(string-length( /data/asset_group/asset_manual ) &gt; 0,  /data/asset_group/asset_manual ,  /data/asset_group/qr_code )"/>
+      <bind nodeset="/data/asset_label" type="string" calculate="instance('assets')/root/item[name =  /data/asset_code ]/label"/>
+      <bind nodeset="/data/asset_confirmed" readonly="true()" type="string" relevant="string-length( /data/asset_label ) &gt; 0"/>
+      <bind nodeset="/data/category" type="string" required="true()" jr:requiredMsg="Choose a category."/>
+      <bind nodeset="/data/description" type="string" required="true()" jr:requiredMsg="Describe the problem." constraint="string-length(normalize-space(.)) &gt; 0" jr:constraintMsg="Describe the problem."/>
+      <bind nodeset="/data/photo" type="binary" required="true()" jr:requiredMsg="Take a photo." orx:max-pixels="1024"/>
+      <bind nodeset="/data/occurred_at" type="dateTime" required="true()" jr:requiredMsg="Enter when the breakdown happened." constraint=". &lt;= now()" jr:constraintMsg="The time cannot be in the future."/>
+      <setvalue ref="/data/occurred_at" event="odk-instance-first-load" value="now()"/>
+      <bind nodeset="/data/meta/instanceID" type="string" readonly="true()" jr:preload="uid"/>
+      <bind nodeset="/data/meta/instanceName" type="string" calculate="concat( /data/asset_label , ' - ',  /data/occurred_at )"/>
+    </model>
+  </h:head>
+  <h:body>
+    <select1 ref="/data/reporter">
+      <label>Who is reporting?</label>
+      <hint>Select your name.</hint>
+      <itemset nodeset="instance('reporters')/root/item">
+        <value ref="name"/>
+        <label ref="label"/>
+      </itemset>
+    </select1>
+    <group appearance="field-list" ref="/data/asset_group">
+      <label>Asset</label>
+      <input ref="/data/asset_group/qr_code">
+        <label>Scan the asset QR label</label>
+        <hint>Tap Scan and point at the label. If it will not scan, choose the asset below.</hint>
+      </input>
+      <select1 ref="/data/asset_group/asset_manual">
+        <label>Or choose the asset from the list</label>
+        <hint>Only if the QR label cannot be scanned.</hint>
+        <itemset nodeset="instance('assets')/root/item">
+          <value ref="name"/>
+          <label ref="label"/>
+        </itemset>
+      </select1>
+    </group>
+    <input ref="/data/asset_confirmed">
+      <label>Asset: <output value=" /data/asset_label "/></label>
+      <hint>Check this is the machine with the problem. If it is wrong, scan again or choose from the list.</hint>
+    </input>
+    <select1 ref="/data/category">
+      <label>Category</label>
+      <itemset nodeset="instance('categories')/root/item">
+        <value ref="name"/>
+        <label ref="label"/>
+      </itemset>
+    </select1>
+    <input ref="/data/description" appearance="multiline">
+      <label>Describe the problem</label>
+      <hint>Do not include names, phone numbers or customer details.</hint>
+    </input>
+    <upload ref="/data/photo" mediatype="image/*" appearance="new">
+      <label>Photo of the problem</label>
+      <hint>Take a new photo. Keep faces, ID cards and whiteboards out of the photo.</hint>
+    </upload>
+    <input ref="/data/occurred_at">
+      <label>When did the breakdown happen?</label>
+      <hint>Defaults to now. Change only if it started earlier.</hint>
+    </input>
+  </h:body>
+</h:html>

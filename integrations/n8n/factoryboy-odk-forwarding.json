@@ -1,0 +1,195 @@
+{
+  "id": "factoryboyOdkFwd",
+  "name": "FactoryBoy ODK Forwarding",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "a1000000-0000-4000-8000-000000000001",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [0, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Configure these values for the pilot deployment before activating the workflow.\n// Use placeholder values only in this repository; keep real IDs and URLs out of Git.\nconst CONFIG = {\n  central_base_url: 'REPLACE_WITH_ODK_CENTRAL_BASE_URL', // e.g. https://central.example.org (no trailing slash)\n  project_id: 'REPLACE_WITH_ODK_PROJECT_ID',\n  form_id: 'factoryboy_breakdown',\n  engine_base_url: 'REPLACE_WITH_ENGINE_BASE_URL', // e.g. http://host.docker.internal:8080 (no trailing slash)\n  tenant_id: 'REPLACE_WITH_TENANT_UUID',\n  factory_id: 'REPLACE_WITH_FACTORY_UUID',\n  lookback_minutes: 30,\n};\n\nconst placeholders = Object.entries(CONFIG).filter(\n  ([, value]) => typeof value === 'string' && value.startsWith('REPLACE_WITH_'),\n);\nif (placeholders.length > 0) {\n  throw new Error(\n    'Edit CONFIG in the Build Window node before running: ' +\n      placeholders.map(([key]) => key).join(', '),\n  );\n}\n\nconst lookbackMinutes = Number(CONFIG.lookback_minutes);\nif (!Number.isFinite(lookbackMinutes) || lookbackMinutes <= 0) {\n  throw new Error('CONFIG.lookback_minutes must be a positive number');\n}\n\nconst centralBase = CONFIG.central_base_url.replace(/\\/+$/, '');\nconst engineBase = CONFIG.engine_base_url.replace(/\\/+$/, '');\nconst projectId = encodeURIComponent(CONFIG.project_id);\nconst formId = encodeURIComponent(CONFIG.form_id);\nconst tenantId = encodeURIComponent(CONFIG.tenant_id);\nconst factoryId = encodeURIComponent(CONFIG.factory_id);\n\n// OData submissionDate is compared with an unquoted ISO 8601 datetime.\nconst since = $now.toUTC().minus({ minutes: lookbackMinutes }).toISO();\n\nreturn [\n  {\n    json: {\n      since,\n      lookback_minutes: lookbackMinutes,\n      central_submissions_url: `${centralBase}/v1/projects/${projectId}/forms/${formId}.svc/Submissions`,\n      engine_assets_by_qr_url: `${engineBase}/v1/tenants/${tenantId}/factories/${factoryId}/assets/by-qr`,\n      engine_ingest_url: `${engineBase}/v1/tenants/${tenantId}/factories/${factoryId}/ingest/odk/submissions`,\n    },\n  },\n];"
+      },
+      "id": "a1000000-0000-4000-8000-000000000002",
+      "name": "Build Window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 0]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.central_submissions_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendQuery": true,
+        "specifyQuery": "keypair",
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "$filter",
+              "value": "=__system/submissionDate ge {{ $json.since }}"
+            },
+            {
+              "name": "$top",
+              "value": "100"
+            }
+          ]
+        },
+        "options": {
+          "pagination": {
+            "pagination": {
+              "paginationMode": "responseContainsNextURL",
+              "nextURL": "={{ $response.body['@odata.nextLink'] }}",
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body || !$response.body['@odata.nextLink'] }}",
+              "limitPagesFetched": true,
+              "maxRequests": 25
+            }
+          }
+        }
+      },
+      "id": "a1000000-0000-4000-8000-000000000003",
+      "name": "Fetch ODK Submissions",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [440, 0],
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "odk-central-web-user",
+          "name": "ODK Central web user"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const pages = $input.all();\nconst config = $('Build Window').first().json;\nconst rows = [];\n\nfor (const page of pages) {\n  const body = page.json;\n  const value = body && Array.isArray(body.value) ? body.value : [];\n  for (const row of value) {\n    const system = row && row.__system ? row.__system : {};\n    const submissionId = row && typeof row.__id === 'string' ? row.__id : '';\n    const formVersion = typeof system.formVersion === 'string' ? system.formVersion : '';\n    const assetCode = row && typeof row.asset_code === 'string' ? row.asset_code.trim() : '';\n    const occurredAt = row && typeof row.occurred_at === 'string' ? row.occurred_at.trim() : '';\n\n    const missing = [];\n    if (!submissionId) missing.push('__id');\n    if (!formVersion) missing.push('__system.formVersion');\n    if (!assetCode) missing.push('asset_code');\n    if (!occurredAt) missing.push('occurred_at');\n    if (missing.length > 0) {\n      throw new Error(\n        `ODK submission ${submissionId || '(no __id)'} is missing required field(s): ${missing.join(', ')}`,\n      );\n    }\n\n    rows.push({\n      json: {\n        submission_id: submissionId,\n        form_version: formVersion,\n        asset_code: assetCode,\n        occurred_at: occurredAt,\n        asset_lookup_url: config.engine_assets_by_qr_url,\n        ingest_url: config.engine_ingest_url,\n      },\n    });\n  }\n}\n\nreturn rows;"
+      },
+      "id": "a1000000-0000-4000-8000-000000000004",
+      "name": "Extract Submissions",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 0]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.asset_lookup_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendQuery": true,
+        "specifyQuery": "keypair",
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "qr_code",
+              "value": "={{ $json.asset_code }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000005",
+      "name": "Lookup Asset by QR",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [880, 0],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "factoryboy-engine-operator",
+          "name": "FactoryBoy Engine Operator Token"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const submissions = $('Extract Submissions').all();\n\nreturn $input.all().map((item, index) => {\n  const submission = submissions[index] && submissions[index].json;\n  if (!submission) {\n    throw new Error(`Missing submission for asset lookup result index ${index}`);\n  }\n  const asset = item.json;\n  if (!asset || typeof asset.id !== 'string' || asset.id.length === 0) {\n    throw new Error(\n      `Asset lookup for QR code \"${submission.asset_code}\" returned no asset id`,\n    );\n  }\n  return {\n    json: {\n      submission_id: submission.submission_id,\n      form_version: submission.form_version,\n      asset_id: asset.id,\n      occurred_at: submission.occurred_at,\n      ingest_url: submission.ingest_url,\n      asset_code: submission.asset_code,\n    },\n  };\n});"
+      },
+      "id": "a1000000-0000-4000-8000-000000000006",
+      "name": "Build Ingest Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.ingest_url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ submission_id: $json.submission_id, form_version: $json.form_version, asset_id: $json.asset_id, occurred_at: $json.occurred_at, actor_role: 'operator_reporter' }) }}",
+        "options": {}
+      },
+      "id": "a1000000-0000-4000-8000-000000000007",
+      "name": "Ingest ODK Submission",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.5,
+      "position": [1320, 0],
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "factoryboy-engine-operator",
+          "name": "FactoryBoy Engine Operator Token"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000
+    },
+    {
+      "parameters": {
+        "jsCode": "const payloads = $('Build Ingest Payload').all();\n\nreturn $input.all().map((item, index) => {\n  const payload = payloads[index] ? payloads[index].json : {};\n  const body = item.json || {};\n  const ticket = body.ticket || {};\n  return {\n    json: {\n      submission_id: payload.submission_id,\n      asset_id: payload.asset_id,\n      event_id: body.event_id,\n      outcome: body.outcome,\n      replayed: body.replayed,\n      ticket_id: ticket.id,\n      ticket_status: ticket.status,\n    },\n  };\n});"
+      },
+      "id": "a1000000-0000-4000-8000-000000000008",
+      "name": "Summarize Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1540, 0]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [[{"node": "Build Window", "type": "main", "index": 0}]]
+    },
+    "Build Window": {
+      "main": [[{"node": "Fetch ODK Submissions", "type": "main", "index": 0}]]
+    },
+    "Fetch ODK Submissions": {
+      "main": [[{"node": "Extract Submissions", "type": "main", "index": 0}]]
+    },
+    "Extract Submissions": {
+      "main": [[{"node": "Lookup Asset by QR", "type": "main", "index": 0}]]
+    },
+    "Lookup Asset by QR": {
+      "main": [[{"node": "Build Ingest Payload", "type": "main", "index": 0}]]
+    },
+    "Build Ingest Payload": {
+      "main": [[{"node": "Ingest ODK Submission", "type": "main", "index": 0}]]
+    },
+    "Ingest ODK Submission": {
+      "main": [[{"node": "Summarize Results", "type": "main", "index": 0}]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": false
+}
